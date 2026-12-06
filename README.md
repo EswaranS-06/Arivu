@@ -111,6 +111,19 @@ EXPORT_DIR=./examples/sample_notes python3 eval/run_real_eval.py \
 
 Licensed under the **Apache License, Version 2.0** (see [LICENSE](LICENSE)).
 
-### Dependency License Audit
+### Dependency & Model Licenses
 
-An automated `cargo metadata --format-version 1` audit across all 432 workspace and transitive crates shows only permissive and weak-copyleft licenses (`MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `Unicode-3.0`, `Unlicense`, `CC0-1.0`, `CDLA-Permissive-2.0`, `MPL-2.0`, and `r-efi` dual/tri-licensed `MIT OR Apache-2.0 OR LGPL-2.1-or-later`), with zero GPL-only, AGPL-only, or unknown-license dependencies.
+> Informational summary from `cargo metadata --format-version 1` (432 crates); not legal advice.
+
+All 432 workspace and transitive Rust crates use permissive and weak-copyleft licences (0 GPL-only, AGPL-only, or unknown-licence crates):
+
+- **Weak-copyleft / dual-licensed crates:**
+  - `option-ext 0.2.0`: `MPL-2.0`
+  - `r-efi 5.3.0`: `MIT OR Apache-2.0 OR LGPL-2.1-or-later`
+  - `r-efi 6.0.0`: `MIT OR Apache-2.0 OR LGPL-2.1-or-later`
+- **Top permissive licence expressions (429 crates):** `MIT OR Apache-2.0` (213), `MIT` (77), `Apache-2.0 OR MIT` (24), `MIT/Apache-2.0` (20), `Unicode-3.0` (18), `Apache-2.0` (17), `Unlicense OR MIT` (7), `BSD-3-Clause` (5), `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` (5), plus other `MIT`/`Apache-2.0`/`BSD`/`ISC`/`Zlib`/`Unlicense`/`CC0-1.0`/`CDLA-Permissive-2.0`/`0BSD`/`BSL-1.0` combinations.
+
+| Model | Purpose | License |
+| --- | --- | --- |
+| `Xenova/bge-small-en-v1.5` | Default 384-d embeddings | MIT |
+| `jinaai/jina-reranker-v1-turbo-en` | Optional cross-encoder reranker | Apache-2.0 |
