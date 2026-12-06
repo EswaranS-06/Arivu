@@ -1,0 +1,13 @@
+id,question,expected_note_title,expected_heading,type,split
+1,How should CPU-bound work like ONNX inference be run in Tokio?,Rust Async Notes,Tokio Runtime Basics,answerable,sample
+2,Why use bounded mpsc channels instead of unbounded ones?,Rust Async Notes,Channels and Backpressure,answerable,sample
+3,Which SQLite pragmas allow concurrent readers with a writer?,SQLite FTS5 Guide,WAL Mode and Pragmas,answerable,sample
+4,How do you prevent user punctuation from breaking FTS5 MATCH queries?,SQLite FTS5 Guide,Query Sanitization,answerable,sample
+5,What command checks homelab backup integrity every Sunday?,Homelab Backup Plan,Weekly Verification,answerable,sample
+6,What water temperature and ratio are used for pour-over coffee?,Coffee Brew Ratios,Pour-Over Baseline,answerable,sample
+7,What tire pressure is recommended for 38mm gravel tires on loose trails?,Bike Maintenance Log,Tire Pressure,answerable,sample
+8,What brown-to-green ratio is recommended for compost?,Gardening Compost Guide,Carbon to Nitrogen Balance,answerable,sample
+9,What is the recommended torque spec for carbon road handlebars?, , ,no-answer,sample
+10,How do I configure BGP peering on a Juniper router?, , ,no-answer,sample
+11,What temperature should sourdough starter be fermented at?, , ,no-answer,sample
+12,Which Kubernetes CNI plugin supports eBPF service mesh?, , ,no-answer,sample

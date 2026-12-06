@@ -272,8 +272,9 @@ def run_once(variant: str, mode: str, chunk_tokens: int, thresh: float, split: s
             if split == "all" or row["split"] == split:
                 questions.append(row)
 
-        ans_qs = [q for q in questions if q["type"] != "no-answer"]
-        no_qs = [q for q in questions if q["type"] == "no-answer"]
+        no_types = ("no-answer", "near_miss", "off_topic")
+        ans_qs = [q for q in questions if q["type"] not in no_types]
+        no_qs = [q for q in questions if q["type"] in no_types]
         top1_any = top3_any = top3_all = strict_top1 = low_right_id = no_ok = 0
         rr_sum = 0.0
         search_chars = 0
@@ -300,7 +301,7 @@ def run_once(variant: str, mode: str, chunk_tokens: int, thresh: float, split: s
                     if len(parts) >= 2 and parts[0].isdigit():
                         hits.append((int(parts[0]), parts[1]))
 
-            if q["type"] == "no-answer":
+            if q["type"] in no_types:
                 if is_low:
                     no_ok += 1
                 else:
