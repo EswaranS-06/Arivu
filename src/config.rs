@@ -33,6 +33,7 @@ pub struct AppConfig {
     pub embed_batch: usize,
     pub embed_sort: bool,
     pub import_terms: bool,
+    pub import_exclude_headings: Vec<String>,
     pub rate_limit_per_min: u32,
     pub rate_burst: u32,
     pub trust_proxy: bool,
@@ -134,6 +135,14 @@ impl AppConfig {
         let import_terms = std::env::var("IMPORT_TERMS")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
+        let import_exclude_headings: Vec<String> = std::env::var("IMPORT_EXCLUDE_HEADINGS")
+            .map(|raw| {
+                raw.split(',')
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_else(|_| vec!["change log".to_string(), "changelog".to_string()]);
         let rate_limit_per_min: u32 = std::env::var("RATE_LIMIT_PER_MIN")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -177,6 +186,7 @@ impl AppConfig {
             embed_batch,
             embed_sort,
             import_terms,
+            import_exclude_headings,
             rate_limit_per_min,
             rate_burst,
             trust_proxy,

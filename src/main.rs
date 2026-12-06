@@ -192,6 +192,7 @@ async fn run_import_cli(args: &[String], config: &AppConfig) -> Result<(), Strin
     let mut export_dir: Option<String> = None;
     let mut user_id = config.user_id.clone();
     let mut apply = false;
+    let mut audit = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -203,6 +204,7 @@ async fn run_import_cli(args: &[String], config: &AppConfig) -> Result<(), Strin
                     .ok_or_else(|| "--user requires a value".to_string())?;
             }
             "--apply" => apply = true,
+            "--audit" => audit = true,
             other if !other.starts_with('-') && export_dir.is_none() => {
                 export_dir = Some(other.to_string());
             }
@@ -211,8 +213,32 @@ async fn run_import_cli(args: &[String], config: &AppConfig) -> Result<(), Strin
         i += 1;
     }
     let dir = export_dir.ok_or_else(|| {
-        "Usage: second-brain import <export_dir> [--user <id>] [--apply]".to_string()
+        "Usage: second-brain import <export_dir> [--user <id>] [--apply] [--audit]".to_string()
     })?;
+    if audit {
+        let rep = second_brain::importer::run_audit(
+            std::path::Path::new(&dir),
+            &config.import_exclude_headings,
+        )?;
+        println!(
+            "audit files={} excluded_sections={} secret_notes={} secret_sections={} empty_after_filter={}",
+            rep.total_md_files,
+            rep.excluded_sections_skipped,
+            rep.secret_notes.len(),
+            rep.secret_sections.len(),
+            rep.empty_after_filter.len()
+        );
+        if !rep.secret_notes.is_empty() {
+            println!("secret_notes={:?}", rep.secret_notes);
+        }
+        if !rep.secret_sections.is_empty() {
+            println!("secret_sections={:?}", rep.secret_sections);
+        }
+        if !rep.empty_after_filter.is_empty() {
+            println!("empty_after_filter={:?}", rep.empty_after_filter);
+        }
+        return Ok(());
+    }
     let rep = second_brain::importer::run_import(
         std::path::Path::new(&dir),
         &user_id,
@@ -222,19 +248,24 @@ async fn run_import_cli(args: &[String], config: &AppConfig) -> Result<(), Strin
     )
     .await?;
     println!(
-        "import dry_run={} files={} added={} updated={} skipped={} rejected_notes={} rejected_sections={} changelog_skipped={} missing={} tokens_est={} time_s={:.2}",
+        "import dry_run={} files={} added={} updated={} skipped={} rejected_notes={} secret_skipped_notes={} empty_notes={} rejected_sections={} changelog_skipped={} missing={} tokens_est={} time_s={:.2}",
         rep.dry_run,
         rep.total_md_files,
         rep.added.len(),
         rep.updated.len(),
         rep.skipped.len(),
         rep.rejected_notes.len(),
+        rep.secret_skipped_notes.len(),
+        rep.empty_notes.len(),
         rep.rejected_sections.len(),
         rep.changelog_sections_skipped,
         rep.missing_in_export.len(),
         rep.total_tokens_est,
         rep.elapsed_secs
     );
+    if !rep.secret_skipped_notes.is_empty() {
+        println!("secret_skipped_notes={:?}", rep.secret_skipped_notes);
+    }
     if !rep.rejected_sections.is_empty() {
         println!("rejected_sections={:?}", rep.rejected_sections);
     }

@@ -17,11 +17,22 @@ pub struct ImportReport {
     pub updated: Vec<String>,
     pub skipped: Vec<String>,
     pub rejected_notes: Vec<String>,
+    pub secret_skipped_notes: Vec<String>,
+    pub empty_notes: Vec<String>,
     pub rejected_sections: Vec<(String, String)>,
     pub changelog_sections_skipped: usize,
     pub missing_in_export: Vec<String>,
     pub total_tokens_est: usize,
     pub elapsed_secs: f64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AuditReport {
+    pub total_md_files: usize,
+    pub excluded_sections_skipped: usize,
+    pub secret_notes: Vec<(String, String)>,
+    pub secret_sections: Vec<(String, String, String)>,
+    pub empty_after_filter: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -55,6 +66,15 @@ pub fn filter_sections_for_import(
     title: &str,
     markdown: &str,
 ) -> (String, usize, Vec<(String, String)>) {
+    let defaults = ["change log".to_string(), "changelog".to_string()];
+    filter_sections_with_exclusions(title, markdown, &defaults)
+}
+
+pub fn filter_sections_with_exclusions(
+    title: &str,
+    markdown: &str,
+    exclude_headings: &[String],
+) -> (String, usize, Vec<(String, String)>) {
     let mut sections: Vec<(String, Vec<String>)> = Vec::new();
     let mut cur_heading = "(intro)".to_string();
     let mut cur_lines: Vec<String> = Vec::new();
@@ -81,13 +101,16 @@ pub fn filter_sections_for_import(
     }
 
     let mut kept_parts = Vec::new();
-    let mut changelog_skipped = 0usize;
+    let mut excluded_skipped = 0usize;
     let mut rejected_secs = Vec::new();
 
     for (heading, lines) in sections {
         let h_low = heading.to_ascii_lowercase();
-        if h_low.contains("change log") {
-            changelog_skipped += 1;
+        if exclude_headings
+            .iter()
+            .any(|ex| !ex.is_empty() && h_low.contains(ex.as_str()))
+        {
+            excluded_skipped += 1;
             continue;
         }
         let body = lines.join("\n");
@@ -103,7 +126,7 @@ pub fn filter_sections_for_import(
 
     (
         kept_parts.join("\n\n").trim().to_string(),
-        changelog_skipped,
+        excluded_skipped,
         rejected_secs,
     )
 }
@@ -369,12 +392,19 @@ pub async fn run_import(
 
         let raw_md =
             std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-        let (clean_md, ch_skip, rej_secs) = filter_sections_for_import(&title, &raw_md);
+        let (clean_md, ch_skip, rej_secs) =
+            filter_sections_with_exclusions(&title, &raw_md, &config.import_exclude_headings);
+        let had_secret_secs = !rej_secs.is_empty();
         report.changelog_sections_skipped += ch_skip;
         report.rejected_sections.extend(rej_secs);
 
         if clean_md.trim().is_empty() {
-            report.rejected_notes.push(title);
+            report.rejected_notes.push(title.clone());
+            if had_secret_secs {
+                report.secret_skipped_notes.push(title);
+            } else {
+                report.empty_notes.push(title);
+            }
             continue;
         }
 
@@ -391,7 +421,8 @@ pub async fn run_import(
         let extra_terms = meta.map(|m| m.extra_terms.clone()).unwrap_or_default();
 
         if validate_no_secrets(&title, &tags, "").is_err() {
-            report.rejected_notes.push(title);
+            report.rejected_notes.push(title.clone());
+            report.secret_skipped_notes.push(title);
             continue;
         }
 
@@ -508,5 +539,90 @@ pub async fn run_import(
 
     report.missing_in_export = storage.mark_missing_in_export(user_id, &present_titles)?;
     report.elapsed_secs = t0.elapsed().as_secs_f64();
+    Ok(report)
+}
+
+pub fn run_audit(export_dir: &Path, exclude_headings: &[String]) -> Result<AuditReport, String> {
+    if !export_dir.is_dir() {
+        return Err(format!(
+            "Export directory not found: {}",
+            export_dir.display()
+        ));
+    }
+    let meta_map = load_csv_metadata(export_dir, false);
+    let mut md_files = Vec::new();
+    collect_files(export_dir, "md", &mut md_files);
+    md_files.sort();
+
+    let mut report = AuditReport {
+        total_md_files: md_files.len(),
+        ..Default::default()
+    };
+    let mut seen_titles = HashSet::new();
+
+    for path in &md_files {
+        let rel = path
+            .strip_prefix(export_dir)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        let title = clean_notion_title(stem, &rel, &seen_titles);
+        seen_titles.insert(title.to_ascii_lowercase());
+
+        let base_title = hash_suffix_re()
+            .replace(stem, "")
+            .trim()
+            .to_ascii_lowercase();
+        let tags = meta_map
+            .get(&base_title)
+            .map(|m| m.tags.clone())
+            .unwrap_or_default();
+        if let Err(reason) = validate_no_secrets(&title, &tags, "") {
+            report.secret_notes.push((title.clone(), reason));
+        }
+
+        let raw_md =
+            std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        let (clean_md, ch_skip, rej_secs) =
+            filter_sections_with_exclusions(&title, &raw_md, exclude_headings);
+        report.excluded_sections_skipped += ch_skip;
+
+        if !rej_secs.is_empty() {
+            // Re-run section check to capture reason without storing any secret text
+            for (t, h) in rej_secs {
+                let mut reason = "secret pattern matched".to_string();
+                let mut in_sec = h == "(intro)";
+                let mut buf = String::new();
+                for line in raw_md.lines() {
+                    let trimmed = line.trim_start();
+                    if trimmed.starts_with('#') {
+                        let lvl = trimmed.chars().take_while(|&c| c == '#').count();
+                        if (1..=6).contains(&lvl) {
+                            let hd = trimmed[lvl..].trim();
+                            if !hd.is_empty() {
+                                if in_sec && !buf.is_empty() {
+                                    break;
+                                }
+                                in_sec = hd == h;
+                            }
+                        }
+                    }
+                    if in_sec {
+                        buf.push_str(line);
+                        buf.push('\n');
+                    }
+                }
+                if let Err(r) = validate_no_secrets("", &[], &buf) {
+                    reason = r;
+                }
+                report.secret_sections.push((t, h, reason));
+            }
+        }
+        if clean_md.trim().is_empty() {
+            report.empty_after_filter.push(title);
+        }
+    }
+
     Ok(report)
 }

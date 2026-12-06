@@ -69,6 +69,7 @@ fn test_config_for_user(data_dir: PathBuf, user_id: &str) -> Arc<AppConfig> {
         embed_batch: 16,
         embed_sort: false,
         import_terms: false,
+        import_exclude_headings: vec!["change log".to_string(), "changelog".to_string()],
         rate_limit_per_min: 60,
         rate_burst: 30,
         trust_proxy: false,
@@ -1039,6 +1040,59 @@ async fn e4_rate_limiter_hardening() {
         }
         let _ = resp.into_body().collect().await;
     }
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn e5_importer_audit_and_exclude_headings() {
+    let dir = std::env::temp_dir().join(format!(
+        "sb_e5_audit_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let export_dir = dir.join("export");
+    std::fs::create_dir_all(&export_dir).unwrap();
+
+    // Note 1: has a Change log section, a custom Scratchpad section, and a secret section (FAKE)
+    std::fs::write(
+        export_dir.join("Note One abcdef0123456789abcdef0123456789.md"),
+        "# Intro\nClean text.\n\n## Scratchpad\nTemporary draft.\n\n## Change log\n2026-01-01 init.\n\n## Credentials\napi_key = \"FAKE_TEST_KEY_1234567890\" // allow-secret-test\n",
+    )
+    .unwrap();
+    // Note 2: only a Change log section -> becomes empty after filter (not a secret skip)
+    std::fs::write(
+        export_dir.join("Note Two.md"),
+        "## Change log\nOnly changelog here.\n",
+    )
+    .unwrap();
+
+    let excludes = vec![
+        "change log".to_string(),
+        "changelog".to_string(),
+        "scratchpad".to_string(),
+    ];
+    let audit = second_brain::importer::run_audit(&export_dir, &excludes).unwrap();
+    assert_eq!(audit.total_md_files, 2);
+    assert_eq!(audit.excluded_sections_skipped, 3); // 2 change log + 1 scratchpad
+    assert_eq!(audit.secret_notes.len(), 0);
+    assert_eq!(audit.secret_sections.len(), 1);
+    assert_eq!(audit.secret_sections[0].0, "Note One");
+    assert_eq!(audit.secret_sections[0].1, "Credentials");
+    assert_eq!(audit.empty_after_filter, vec!["Note Two".to_string()]);
+
+    let mut cfg = (*test_config(dir.clone())).clone();
+    cfg.import_exclude_headings = excludes;
+    let rep = second_brain::importer::run_import(&export_dir, "default", false, &cfg, None)
+        .await
+        .unwrap();
+    assert_eq!(rep.changelog_sections_skipped, 3);
+    assert_eq!(rep.rejected_sections.len(), 1);
+    assert_eq!(rep.empty_notes, vec!["Note Two".to_string()]);
+    assert_eq!(rep.secret_skipped_notes.len(), 0);
+    assert_eq!(rep.added, vec!["Note One".to_string()]);
 
     let _ = std::fs::remove_dir_all(dir);
 }
