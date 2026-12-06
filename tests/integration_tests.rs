@@ -1096,3 +1096,70 @@ async fn e5_importer_audit_and_exclude_headings() {
 
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn f1_audit_whole_note_and_excluded_sections() {
+    let dir = std::env::temp_dir().join(format!(
+        "sb_f1_audit_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let export_dir = dir.join("export");
+    std::fs::create_dir_all(&export_dir).unwrap();
+
+    // (a) Included section + (b) Excluded Change log section with fake secret
+    std::fs::write(
+        export_dir.join("Case A and B.md"),
+        "# Notes\nClean body.\n\n## Change log\n2026-01-01 password = FAKE-NOT-A-SECRET-123 // allow-secret-test\n",
+    )
+    .unwrap();
+    // (c) Markdown table row with fake secret in included section
+    std::fs::write(
+        export_dir.join("Case C Table.md"),
+        "# Config\n| Key | Val |\n| --- | --- |\n| api_key | api_key: FAKE_TABLE_KEY_999999 |\n",
+    )
+    .unwrap();
+    // (d) Fenced code block with fake secret in included section
+    std::fs::write(
+        export_dir.join("Case D Code.md"),
+        "# Script\n```bash\npassword=FAKE-CODE-BLOCK-456\n```\n",
+    )
+    .unwrap();
+    // (e) Split over two lines (password:\nFAKE-NOT-A-SECRET-789)
+    std::fs::write(
+        export_dir.join("Case E Multiline.md"),
+        "# Multiline\npassword:\nFAKE-NOT-A-SECRET-789\n",
+    )
+    .unwrap();
+    // (f) Clean note
+    std::fs::write(
+        export_dir.join("Case F Clean.md"),
+        "# Clean\nJust normal architecture notes.\n",
+    )
+    .unwrap();
+
+    let excludes = vec!["change log".to_string(), "changelog".to_string()];
+    let audit = second_brain::importer::run_audit(&export_dir, &excludes).unwrap();
+    assert_eq!(audit.total_md_files, 5);
+    assert_eq!(audit.excluded_sections_skipped, 1);
+    assert_eq!(audit.secret_in_excluded_sections.len(), 1);
+    assert_eq!(audit.secret_in_excluded_sections[0].0, "Case A and B");
+    assert_eq!(audit.secret_in_excluded_sections[0].1, "Change log");
+    assert_eq!(audit.secret_in_excluded_sections[0].2, 5);
+    assert_eq!(audit.secret_sections.len(), 3); // C, D, E
+
+    let cfg = test_config(dir.clone());
+    let rep = second_brain::importer::run_import(&export_dir, "default", false, &cfg, None)
+        .await
+        .unwrap();
+    assert_eq!(rep.secret_in_excluded_sections, 1);
+    // Case A and B is still kept (secret was only in excluded Change log), Case F Clean is kept
+    assert!(rep.added.contains(&"Case A and B".to_string()));
+    assert!(rep.added.contains(&"Case F Clean".to_string()));
+    // C, D, E had secrets in their only included sections -> skipped
+    assert_eq!(rep.secret_skipped_notes.len(), 3);
+
+    let _ = std::fs::remove_dir_all(dir);
+}
