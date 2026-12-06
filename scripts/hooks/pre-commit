@@ -1,0 +1,58 @@
+#!/bin/sh
+set -eu
+
+STAGED_FILES=$(git diff --cached --name-only --diff-filter=ACM)
+if [ -z "$STAGED_FILES" ]; then
+  exit 0
+fi
+
+# 1 & 2: Block large files (>1 MB) and forbidden paths
+printf '%s\n' "$STAGED_FILES" | while IFS= read -r f; do
+  [ -z "$f" ] && continue
+  case "$f" in
+    data/*|*/data/*|*.db|*.db-wal|*.db-shm|*.sqlite*|token*|*.sha256|eval/golden_real*|eval/*questions.txt|*REPORT*.md|eval/PROGRESS.md|*.zip|*.tar.gz|*.tgz|target/*|*/target/*|.env|.env.*|*.pem|*.key)
+      echo "BLOCKED ($f): forbidden path pattern" >&2
+      exit 1
+      ;;
+  esac
+  if [ -f "$f" ]; then
+    sz=$(wc -c < "$f" | tr -d ' ')
+    if [ "$sz" -gt 1048576 ]; then
+      echo "BLOCKED ($f): file exceeds 1 MB ($sz bytes)" >&2
+      exit 1
+    fi
+  fi
+done
+
+# 3: Scan staged diff added lines for secret patterns (skip lines with FAKE or allow-secret-test)
+DIFF_FILE=$(mktemp)
+trap 'rm -f "$DIFF_FILE"' EXIT
+git diff --cached -U0 --diff-filter=ACM | grep '^+' | grep -v '^+++' | grep -v -E 'FAKE|allow-secret-test' > "$DIFF_FILE" || true
+
+if grep -qE -- '-----BEGIN ([A-Z0-9 ]+ )?PRIVATE KEY-----' "$DIFF_FILE"; then
+  echo "BLOCKED (staged diff): private key block detected" >&2
+  exit 1
+fi
+if grep -qE -- 'AKIA[0-9A-Z]{16}' "$DIFF_FILE"; then
+  echo "BLOCKED (staged diff): AWS AKIA key pattern detected" >&2
+  exit 1
+fi
+if grep -qE -- 'Bearer[[:space:]]+[A-Za-z0-9._-]{20,}' "$DIFF_FILE"; then
+  echo "BLOCKED (staged diff): long Bearer token detected" >&2
+  exit 1
+fi
+if grep -qiE -- '(password|passwd|secret|api_key|token)[[:space:]]*[:=][[:space:]]*["'\''][^"'\'']{8,}["'\'']' "$DIFF_FILE"; then
+  echo "BLOCKED (staged diff): secret assignment detected" >&2
+  exit 1
+fi
+
+# 4: Grep staged diff for private terms from .git/private-terms.txt (case-insensitive)
+TERMS_FILE=".git/private-terms.txt"
+if [ -f "$TERMS_FILE" ]; then
+  if grep -qiFf "$TERMS_FILE" "$DIFF_FILE"; then
+    echo "BLOCKED (staged diff): matched private term in .git/private-terms.txt" >&2
+    exit 1
+  fi
+fi
+
+exit 0
