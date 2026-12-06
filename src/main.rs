@@ -115,6 +115,20 @@ async fn main() {
             std::process::exit(1);
         }
     };
+    eprintln!(
+        "effective_config SEARCH_MODE={} GATE_TYPE={} LOW_MATCH_THRESHOLD={:.3} GATE_X={:.3} GATE_COS={:.3} GATE_COV={:.3} GATE_BM25={:.3} GATE_W={:?} EMBED_MODEL={} RERANKER=loaded CHUNK_TOKENS={} CHUNK_CONTEXT={}",
+        config.search_mode,
+        config.gate_type,
+        config.low_match_threshold,
+        config.gate_x,
+        config.gate_cos,
+        config.gate_cov,
+        config.gate_bm25,
+        config.gate_w,
+        config.embed_model,
+        config.target_chunk_tokens,
+        config.chunk_context,
+    );
     eprintln!("Arivu MCP listening on {}", config.bind_addr);
 
     if let Err(e) = axum::serve(

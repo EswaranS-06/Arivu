@@ -213,12 +213,43 @@ def start_server(data_dir: Path, mode: str, chunk_tokens: int, thresh: float, to
     raise RuntimeError("Server startup timeout")
 
 
+def read_proc_cfg_env(pid: int) -> dict[str, str]:
+    keys = {
+        "SEARCH_MODE", "GATE_TYPE", "LOW_MATCH_THRESHOLD", "GATE_X",
+        "GATE_COS", "GATE_COV", "GATE_BM25", "EMBED_MODEL",
+        "CHUNK_TOKENS", "CHUNK_CONTEXT", "GATE_SOFT",
+    }
+    out = {}
+    try:
+        raw = Path(f"/proc/{pid}/environ").read_bytes()
+        for item in raw.split(b"\x00"):
+            if b"=" in item:
+                k, v = item.decode("utf-8", errors="replace").split("=", 1)
+                if k in keys:
+                    out[k] = v
+    except Exception:
+        pass
+    return out
+
+
+def read_effective_log_line(log_path: Path) -> str:
+    try:
+        for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("effective_config "):
+                return line
+    except Exception:
+        pass
+    return "effective_config UNKNOWN"
+
+
 def run_once(variant: str, mode: str, chunk_tokens: int, thresh: float, split: str, keep_db: bool, show_failures: bool, golden_path: Path, gate_type: str = "raw", gate_x: float = 0.02, gate_cos: float = 0.55, gate_cov: float = 0.50, gate_bm25: float = 0.50):
     data_dir = TMP_ROOT / f"db_{variant}_{mode}_{gate_type}_{chunk_tokens}_{thresh}"
     if data_dir.exists():
         shutil.rmtree(data_dir)
     token = secrets.token_hex(32)
     proc = start_server(data_dir, mode, chunk_tokens, thresh, token, gate_type=gate_type, gate_x=gate_x, gate_cos=gate_cos, gate_cov=gate_cov, gate_bm25=gate_bm25)
+    proc_env = read_proc_cfg_env(proc.pid)
+    eff_log = read_effective_log_line(data_dir / "server.log")
     try:
         c = Client(token)
         c.call("initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "real", "version": "1"}})
@@ -275,7 +306,7 @@ def run_once(variant: str, mode: str, chunk_tokens: int, thresh: float, split: s
         no_types = ("no-answer", "near_miss", "off_topic")
         ans_qs = [q for q in questions if q["type"] not in no_types]
         no_qs = [q for q in questions if q["type"] in no_types]
-        top1_any = top3_any = top3_all = strict_top1 = low_right_id = no_ok = 0
+        top1_any = top3_any = top3_all = strict_top1 = low_right_id = ans_flagged = no_ok = 0
         rr_sum = 0.0
         search_chars = 0
         answered_chars = 0
@@ -311,6 +342,7 @@ def run_once(variant: str, mode: str, chunk_tokens: int, thresh: float, split: s
                 exp_titles = [t.strip().lower() for t in raw_exp.split(";") if t.strip()]
                 exp_ids = {title_to_id[t] for t in exp_titles if t in title_to_id}
                 if is_low:
+                    ans_flagged += 1
                     if any(cid in exp_ids for cid in closest_ids):
                         low_right_id += 1
                     failures.append((q["id"], q["type"], raw_exp, [f"LowMatch:{id_to_title.get(i, i)}" for i in closest_ids] or ["NoMatch"]))
@@ -366,9 +398,14 @@ def run_once(variant: str, mode: str, chunk_tokens: int, thresh: float, split: s
             f"notes={len(title_to_id)} rejected={len(rejected)} chunks={total_chunks} import_s={import_s:.2f} db_mb={db_bytes/1048576:.2f} | "
             f"strict1={strict_top1}/{n_ans} top1_any={top1_any}/{n_ans} ({100*top1_any/max(1,n_ans):.1f}%) "
             f"top3_any={top3_any}/{n_ans} ({100*top3_any/max(1,n_ans):.1f}%) top3_all={top3_all}/{n_ans} "
-            f"mrr={rr_sum/max(1,n_ans):.4f} no_ans={no_ok}/{n_no} low_right_id={low_right_id} "
+            f"mrr={rr_sum/max(1,n_ans):.4f} no_ans={no_ok}/{n_no} ans_flagged={ans_flagged}/{n_ans} low_right_id={low_right_id} "
             f"top1_incl_low={top1_any+low_right_id}/{n_ans} tok_search={avg_s_tok:.1f} tok_answered={avg_a_tok:.1f} p50={p50:.1f}ms p95={p95:.1f}ms"
         )
+        print(f"  {eff_log} | proc_env={proc_env}")
+        if mode != "hybrid_rerank" and p50 > 1000.0:
+            print(f"  WARNING: SEARCH_MODE={mode} != hybrid_rerank but p50={p50:.1f}ms > 1000ms")
+        if gate_type in ("g0", "raw") and mode != "hybrid_rerank" and no_ok > 0:
+            print(f"  WARNING: gate={gate_type} rejected {no_ok}/{n_no} no-answer questions (g0 should not gate!)")
         if rejected:
             print("  REJECTED:", [(t, r) for t, r in rejected])
         if sample_ctx:
