@@ -116,9 +116,10 @@ async fn main() {
         }
     };
     eprintln!(
-        "effective_config SEARCH_MODE={} GATE_TYPE={} LOW_MATCH_THRESHOLD={:.3} GATE_X={:.3} GATE_COS={:.3} GATE_COV={:.3} GATE_BM25={:.3} GATE_W={:?} EMBED_MODEL={} RERANKER=loaded CHUNK_TOKENS={} CHUNK_CONTEXT={}",
+        "effective_config SEARCH_MODE={} GATE_TYPE={} GATE_SOFT={} LOW_MATCH_THRESHOLD={:.3} GATE_X={:.3} GATE_COS={:.3} GATE_COV={:.3} GATE_BM25={:.3} GATE_W={:?} EMBED_MODEL={} RERANKER=loaded CHUNK_TOKENS={} CHUNK_CONTEXT={}",
         config.search_mode,
         config.gate_type,
+        config.gate_soft,
         config.low_match_threshold,
         config.gate_x,
         config.gate_cos,

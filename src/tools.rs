@@ -436,6 +436,24 @@ impl MemoryService {
         }
 
         if reranked.is_empty() || !gate_pass {
+            if self.config.gate_soft {
+                let top_hit = reranked.iter().find_map(|r| candidates.get(r.index));
+                let msg = match top_hit {
+                    None => "No match.".to_string(),
+                    Some(c) => {
+                        let raw_snip = if c.summary.is_empty() {
+                            crate::models::one_line_summary(&c.content, &c.section, 70)
+                        } else {
+                            c.summary.clone()
+                        };
+                        let snip: String = raw_snip.chars().take(70).collect();
+                        let line = format!("weak | {} | {} | {}", c.note_id, c.title, snip);
+                        let est = (line.len() + 12) / 4;
+                        format!("{line} | ~{est}t")
+                    }
+                };
+                return Ok(CallToolResult::success(vec![ContentBlock::text(msg)]));
+            }
             let mut ids = Vec::new();
             let mut seen = HashSet::new();
             for r in &reranked {

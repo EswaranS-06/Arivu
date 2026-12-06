@@ -30,6 +30,7 @@ pub struct AppConfig {
     pub gate_cov: f32,
     pub gate_bm25: f32,
     pub gate_w: [f32; 4],
+    pub gate_soft: bool,
     pub embed_batch: usize,
     pub embed_sort: bool,
     pub import_terms: bool,
@@ -124,6 +125,9 @@ impl AppConfig {
             .and_then(|v| v.parse().ok())
             .unwrap_or(0.50);
         let gate_w = parse_gate_w(std::env::var("GATE_W").ok().as_deref());
+        let gate_soft = std::env::var("GATE_SOFT")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
         let embed_batch: usize = std::env::var("EMBED_BATCH")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -183,6 +187,7 @@ impl AppConfig {
             gate_cov,
             gate_bm25,
             gate_w,
+            gate_soft,
             embed_batch,
             embed_sort,
             import_terms,
