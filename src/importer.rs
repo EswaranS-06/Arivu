@@ -1,6 +1,6 @@
 use crate::config::AppConfig;
 use crate::models::ModelEngine;
-use crate::secrets::validate_no_secrets;
+use crate::secrets::{find_secrets_with_lines, validate_no_secrets};
 use crate::storage::{NewChunk, Storage};
 use regex::Regex;
 use sha2::{Digest, Sha256};
@@ -21,6 +21,7 @@ pub struct ImportReport {
     pub empty_notes: Vec<String>,
     pub rejected_sections: Vec<(String, String)>,
     pub changelog_sections_skipped: usize,
+    pub secret_in_excluded_sections: usize,
     pub missing_in_export: Vec<String>,
     pub total_tokens_est: usize,
     pub elapsed_secs: f64,
@@ -31,8 +32,17 @@ pub struct AuditReport {
     pub total_md_files: usize,
     pub excluded_sections_skipped: usize,
     pub secret_notes: Vec<(String, String)>,
-    pub secret_sections: Vec<(String, String, String)>,
+    pub secret_sections: Vec<(String, String, usize, String)>,
+    pub secret_in_excluded_sections: Vec<(String, String, usize, String)>,
     pub empty_after_filter: Vec<String>,
+}
+
+struct ScannedNote {
+    clean_md: String,
+    excluded_sections_skipped: usize,
+    rejected_sections: Vec<(String, String)>,
+    included_secret_findings: Vec<(String, String, usize, String)>,
+    excluded_secret_findings: Vec<(String, String, usize, String)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -75,11 +85,33 @@ pub fn filter_sections_with_exclusions(
     markdown: &str,
     exclude_headings: &[String],
 ) -> (String, usize, Vec<(String, String)>) {
-    let mut sections: Vec<(String, Vec<String>)> = Vec::new();
+    let scanned = scan_raw_note_sections(title, markdown, exclude_headings);
+    (
+        scanned.clean_md,
+        scanned.excluded_sections_skipped,
+        scanned.rejected_sections,
+    )
+}
+
+fn scan_raw_note_sections(title: &str, markdown: &str, exclude_headings: &[String]) -> ScannedNote {
+    // Scan the WHOLE raw note text BEFORE any heading exclusion or chunking.
+    let whole_findings = find_secrets_with_lines(markdown);
+
+    struct Sec {
+        heading: String,
+        start_line: usize,
+        end_line: usize,
+        lines: Vec<String>,
+    }
+
+    let mut sections: Vec<Sec> = Vec::new();
     let mut cur_heading = "(intro)".to_string();
+    let mut cur_start = 1usize;
     let mut cur_lines: Vec<String> = Vec::new();
+    let mut line_no = 0usize;
 
     for line in markdown.lines() {
+        line_no += 1;
         let trimmed = line.trim_start();
         if trimmed.starts_with('#') {
             let level = trimmed.chars().take_while(|&c| c == '#').count();
@@ -87,48 +119,94 @@ pub fn filter_sections_with_exclusions(
                 let heading = trimmed[level..].trim();
                 if !heading.is_empty() {
                     if !cur_lines.is_empty() {
-                        sections.push((cur_heading, cur_lines));
+                        sections.push(Sec {
+                            heading: cur_heading,
+                            start_line: cur_start,
+                            end_line: line_no - 1,
+                            lines: cur_lines,
+                        });
                         cur_lines = Vec::new();
                     }
                     cur_heading = heading.to_string();
+                    cur_start = line_no;
                 }
             }
         }
         cur_lines.push(line.to_string());
     }
     if !cur_lines.is_empty() {
-        sections.push((cur_heading, cur_lines));
+        sections.push(Sec {
+            heading: cur_heading,
+            start_line: cur_start,
+            end_line: line_no.max(cur_start),
+            lines: cur_lines,
+        });
     }
 
     let mut kept_parts = Vec::new();
     let mut excluded_skipped = 0usize;
     let mut rejected_secs = Vec::new();
+    let mut included_findings = Vec::new();
+    let mut excluded_findings = Vec::new();
 
-    for (heading, lines) in sections {
-        let h_low = heading.to_ascii_lowercase();
-        if exclude_headings
+    for sec in sections {
+        let h_low = sec.heading.to_ascii_lowercase();
+        let is_excluded = exclude_headings
             .iter()
-            .any(|ex| !ex.is_empty() && h_low.contains(ex.as_str()))
-        {
+            .any(|ex| !ex.is_empty() && h_low.contains(ex.as_str()));
+        let sec_findings: Vec<_> = whole_findings
+            .iter()
+            .filter(|f| f.line >= sec.start_line && f.line <= sec.end_line)
+            .collect();
+
+        if is_excluded {
             excluded_skipped += 1;
+            for f in sec_findings {
+                excluded_findings.push((
+                    title.to_string(),
+                    sec.heading.clone(),
+                    f.line,
+                    f.rule.to_string(),
+                ));
+            }
             continue;
         }
-        let body = lines.join("\n");
+
+        let body = sec.lines.join("\n");
         if body.trim().is_empty() {
             continue;
         }
-        if validate_no_secrets("", &[], &body).is_err() {
-            rejected_secs.push((title.to_string(), heading));
+        if !sec_findings.is_empty() || validate_no_secrets("", &[], &body).is_err() {
+            rejected_secs.push((title.to_string(), sec.heading.clone()));
+            if sec_findings.is_empty() {
+                included_findings.push((
+                    title.to_string(),
+                    sec.heading,
+                    sec.start_line,
+                    "secret pattern matched".to_string(),
+                ));
+            } else {
+                for f in sec_findings {
+                    included_findings.push((
+                        title.to_string(),
+                        sec.heading.clone(),
+                        f.line,
+                        f.rule.to_string(),
+                    ));
+                }
+            }
             continue;
         }
         kept_parts.push(body);
     }
 
-    (
-        kept_parts.join("\n\n").trim().to_string(),
-        excluded_skipped,
-        rejected_secs,
-    )
+    ScannedNote {
+        clean_md: kept_parts.join("\n\n").trim().to_string(),
+        excluded_sections_skipped: excluded_skipped,
+        rejected_sections: rejected_secs,
+        included_secret_findings: included_findings,
+        excluded_secret_findings: excluded_findings,
+    }
 }
 
 fn collect_files(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
@@ -392,11 +470,12 @@ pub async fn run_import(
 
         let raw_md =
             std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-        let (clean_md, ch_skip, rej_secs) =
-            filter_sections_with_exclusions(&title, &raw_md, &config.import_exclude_headings);
-        let had_secret_secs = !rej_secs.is_empty();
-        report.changelog_sections_skipped += ch_skip;
-        report.rejected_sections.extend(rej_secs);
+        let scanned = scan_raw_note_sections(&title, &raw_md, &config.import_exclude_headings);
+        let had_secret_secs = !scanned.rejected_sections.is_empty();
+        report.changelog_sections_skipped += scanned.excluded_sections_skipped;
+        report.secret_in_excluded_sections += scanned.excluded_secret_findings.len();
+        report.rejected_sections.extend(scanned.rejected_sections);
+        let clean_md = scanned.clean_md;
 
         if clean_md.trim().is_empty() {
             report.rejected_notes.push(title.clone());
@@ -584,42 +663,15 @@ pub fn run_audit(export_dir: &Path, exclude_headings: &[String]) -> Result<Audit
 
         let raw_md =
             std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-        let (clean_md, ch_skip, rej_secs) =
-            filter_sections_with_exclusions(&title, &raw_md, exclude_headings);
-        report.excluded_sections_skipped += ch_skip;
-
-        if !rej_secs.is_empty() {
-            // Re-run section check to capture reason without storing any secret text
-            for (t, h) in rej_secs {
-                let mut reason = "secret pattern matched".to_string();
-                let mut in_sec = h == "(intro)";
-                let mut buf = String::new();
-                for line in raw_md.lines() {
-                    let trimmed = line.trim_start();
-                    if trimmed.starts_with('#') {
-                        let lvl = trimmed.chars().take_while(|&c| c == '#').count();
-                        if (1..=6).contains(&lvl) {
-                            let hd = trimmed[lvl..].trim();
-                            if !hd.is_empty() {
-                                if in_sec && !buf.is_empty() {
-                                    break;
-                                }
-                                in_sec = hd == h;
-                            }
-                        }
-                    }
-                    if in_sec {
-                        buf.push_str(line);
-                        buf.push('\n');
-                    }
-                }
-                if let Err(r) = validate_no_secrets("", &[], &buf) {
-                    reason = r;
-                }
-                report.secret_sections.push((t, h, reason));
-            }
-        }
-        if clean_md.trim().is_empty() {
+        let scanned = scan_raw_note_sections(&title, &raw_md, exclude_headings);
+        report.excluded_sections_skipped += scanned.excluded_sections_skipped;
+        report
+            .secret_sections
+            .extend(scanned.included_secret_findings);
+        report
+            .secret_in_excluded_sections
+            .extend(scanned.excluded_secret_findings);
+        if scanned.clean_md.trim().is_empty() {
             report.empty_after_filter.push(title);
         }
     }

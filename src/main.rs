@@ -221,11 +221,12 @@ async fn run_import_cli(args: &[String], config: &AppConfig) -> Result<(), Strin
             &config.import_exclude_headings,
         )?;
         println!(
-            "audit files={} excluded_sections={} secret_notes={} secret_sections={} empty_after_filter={}",
+            "audit files={} excluded_sections={} secret_notes={} secret_sections={} secret_in_excluded_sections={} empty_after_filter={}",
             rep.total_md_files,
             rep.excluded_sections_skipped,
             rep.secret_notes.len(),
             rep.secret_sections.len(),
+            rep.secret_in_excluded_sections.len(),
             rep.empty_after_filter.len()
         );
         if !rep.secret_notes.is_empty() {
@@ -233,6 +234,12 @@ async fn run_import_cli(args: &[String], config: &AppConfig) -> Result<(), Strin
         }
         if !rep.secret_sections.is_empty() {
             println!("secret_sections={:?}", rep.secret_sections);
+        }
+        if !rep.secret_in_excluded_sections.is_empty() {
+            println!(
+                "secret_in_excluded_sections={:?}",
+                rep.secret_in_excluded_sections
+            );
         }
         if !rep.empty_after_filter.is_empty() {
             println!("empty_after_filter={:?}", rep.empty_after_filter);

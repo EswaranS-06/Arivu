@@ -75,6 +75,38 @@ fn passes_luhn(digits: &str) -> bool {
     sum % 10 == 0
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SecretFinding {
+    pub line: usize,
+    pub rule: &'static str,
+}
+
+pub fn find_secrets_with_lines(text: &str) -> Vec<SecretFinding> {
+    let mut findings = Vec::new();
+    let line_of =
+        |offset: usize| -> usize { text[..offset].bytes().filter(|&b| b == b'\n').count() + 1 };
+    for rule in RULES.iter() {
+        for m in rule.pattern.find_iter(text) {
+            findings.push(SecretFinding {
+                line: line_of(m.start()),
+                rule: rule.label,
+            });
+        }
+    }
+    for m in CARD_CANDIDATE.find_iter(text) {
+        let digits: String = m.as_str().chars().filter(|c| c.is_ascii_digit()).collect();
+        if passes_luhn(&digits) {
+            findings.push(SecretFinding {
+                line: line_of(m.start()),
+                rule: "payment card number",
+            });
+        }
+    }
+    findings.sort_by_key(|f| (f.line, f.rule));
+    findings.dedup();
+    findings
+}
+
 pub fn check_text_for_secrets(text: &str) -> Option<&'static str> {
     for rule in RULES.iter() {
         if rule.pattern.is_match(text) {
