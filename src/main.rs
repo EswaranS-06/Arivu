@@ -117,7 +117,12 @@ async fn main() {
     };
     eprintln!("Arivu MCP listening on {}", config.bind_addr);
 
-    if let Err(e) = axum::serve(listener, app).await {
+    if let Err(e) = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await
+    {
         eprintln!("Server error: {e}");
         std::process::exit(1);
     }

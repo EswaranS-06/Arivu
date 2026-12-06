@@ -70,6 +70,8 @@ fn test_config_for_user(data_dir: PathBuf, user_id: &str) -> Arc<AppConfig> {
         embed_sort: false,
         import_terms: false,
         rate_limit_per_min: 60,
+        rate_burst: 30,
+        trust_proxy: false,
     })
 }
 
@@ -915,6 +917,7 @@ async fn d8_rate_limit_hit_reset_and_off() {
     let (dir, storage) = temp_db("d8_rl");
     let mut cfg = (*test_config(dir.clone())).clone();
     cfg.rate_limit_per_min = 2;
+    cfg.rate_burst = 2;
     let token = "test-app-token-32-bytes-placeholder-0001"; // allow-secret-test
     let token_hash = hash_token_hex(token);
     let app = build_router(storage, models(), Arc::new(cfg), token_hash);
@@ -936,6 +939,104 @@ async fn d8_rate_limit_hit_reset_and_off() {
             .unwrap();
         let resp = app.clone().oneshot(req).await.unwrap();
         assert_eq!(resp.status(), expected);
+        let _ = resp.into_body().collect().await;
+    }
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn e4_rate_limiter_hardening() {
+    // 1. Bounded bucket map + 10-minute idle eviction
+    let lim = second_brain::http::RateLimiter::with_limits(60, 5, 3);
+    let t0 = std::time::Instant::now();
+    assert!(lim.allow_at("ip:1.1.1.1", t0));
+    assert!(lim.allow_at("ip:2.2.2.2", t0));
+    assert!(lim.allow_at("ip:3.3.3.3", t0));
+    assert_eq!(lim.bucket_count(), 3);
+    // Advance > 10 minutes: idle buckets should be evicted when inserting 4th
+    let t_later = t0 + std::time::Duration::from_secs(601);
+    assert!(lim.allow_at("ip:4.4.4.4", t_later));
+    assert_eq!(lim.bucket_count(), 1);
+    // Active cap eviction when all are fresh
+    assert!(lim.allow_at("ip:5.5.5.5", t_later));
+    assert!(lim.allow_at("ip:6.6.6.6", t_later));
+    assert!(lim.allow_at("ip:7.7.7.7", t_later));
+    assert!(lim.bucket_count() <= 3);
+
+    // 2. TRUST_PROXY=0 ignores spoofed X-Forwarded-For; Retry-After present on 429
+    let (dir, storage) = temp_db("e4_rl");
+    let mut cfg = (*test_config(dir.clone())).clone();
+    cfg.rate_limit_per_min = 60;
+    cfg.rate_burst = 2;
+    cfg.trust_proxy = false;
+    let token = "test-app-token-32-bytes-placeholder-0002"; // allow-secret-test
+    let token_hash = hash_token_hex(token);
+    let app_no_proxy = build_router(
+        Arc::clone(&storage),
+        models(),
+        Arc::new(cfg.clone()),
+        token_hash.clone(),
+    );
+    let init_body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"0.1"}}}"#;
+    for (i, expected) in [
+        StatusCode::OK,
+        StatusCode::OK,
+        StatusCode::TOO_MANY_REQUESTS,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/mcp")
+            .header(header::HOST, "127.0.0.1:8000")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header("x-forwarded-for", format!("10.0.0.{}", i + 1))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "application/json, text/event-stream")
+            .body(Body::from(init_body))
+            .unwrap();
+        let resp = app_no_proxy.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), expected);
+        if expected == StatusCode::TOO_MANY_REQUESTS {
+            let ra = resp
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            assert!(ra >= 1);
+        }
+        let _ = resp.into_body().collect().await;
+    }
+
+    // 3. TRUST_PROXY=1 uses X-Forwarded-For for IP buckets & enforces 10/min failed-auth limit
+    cfg.trust_proxy = true;
+    cfg.rate_limit_per_min = 600;
+    cfg.rate_burst = 100;
+    let app_proxy = build_router(storage, models(), Arc::new(cfg), token_hash);
+    for i in 0..11 {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/mcp")
+            .header(header::HOST, "127.0.0.1:8000")
+            .header(header::AUTHORIZATION, "Bearer wrong-token-value-123456") // allow-secret-test
+            .header("x-forwarded-for", "203.0.113.9")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "application/json, text/event-stream")
+            .body(Body::from(init_body))
+            .unwrap();
+        let resp = app_proxy.clone().oneshot(req).await.unwrap();
+        let expected = if i < 10 {
+            StatusCode::UNAUTHORIZED
+        } else {
+            StatusCode::TOO_MANY_REQUESTS
+        };
+        assert_eq!(resp.status(), expected, "attempt {i}");
+        if expected == StatusCode::TOO_MANY_REQUESTS {
+            assert!(resp.headers().get(header::RETRY_AFTER).is_some());
+        }
         let _ = resp.into_body().collect().await;
     }
 

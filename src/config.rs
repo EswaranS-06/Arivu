@@ -34,6 +34,8 @@ pub struct AppConfig {
     pub embed_sort: bool,
     pub import_terms: bool,
     pub rate_limit_per_min: u32,
+    pub rate_burst: u32,
+    pub trust_proxy: bool,
 }
 
 impl AppConfig {
@@ -136,6 +138,13 @@ impl AppConfig {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(60);
+        let rate_burst: u32 = std::env::var("RATE_BURST")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(30);
+        let trust_proxy = std::env::var("TRUST_PROXY")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
 
         Ok(Self {
             bind_addr,
@@ -169,6 +178,8 @@ impl AppConfig {
             embed_sort,
             import_terms,
             rate_limit_per_min,
+            rate_burst,
+            trust_proxy,
         })
     }
 
