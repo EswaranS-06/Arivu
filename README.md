@@ -1,7 +1,116 @@
 # Arivu
 
-Token-light personal memory MCP server in Rust using SQLite (FTS5 + `sqlite-vec`) and local ONNX embeddings.
+**Arivu** is a fast, local-first personal memory [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server written in Rust. It exposes 5 compact MCP tools over Streamable HTTP for saving, searching, reading, updating, and archiving markdown notes—designed for low RAM usage, high retrieval accuracy, and minimal token overhead for calling AI agents.
 
-Early work in progress.
+## Features
 
-Licensed under the [Apache License, Version 2.0](LICENSE).
+- **5-Tool Compact MCP Surface** (Streamable HTTP on `/mcp` and `/mcp/`):
+  - `memory_save` — Save or update a markdown note by title, chunked by heading (`~400` tokens), with context-enriched embeddings and secret rejection.
+  - `memory_search` — Hybrid retrieval (FTS5 BM25 + dense vector search merged via RRF + cross-encoder reranking + low-match gating) returning compact one-line summaries (`id | title | summary | ~tokens`).
+  - `memory_get` — Fetch a note or a single `#` heading section, capped at `1000` tokens with a `truncated` flag.
+  - `memory_update` — Update a note while preserving previous versions in `note_history`.
+  - `memory_forget` — Soft-archive a note so it is hidden from search without deleting history.
+- **Hybrid Retrieval & Low-Match Gate**:
+  - Embeddings: `Xenova/bge-small-en-v1.5` (384-d) via `fastembed` / ONNX Runtime (with optional `bge-base` or `embeddinggemma` support).
+  - Reranker: `jinaai/jina-reranker-v1-turbo-en` cross-encoder.
+  - Storage: SQLite (`WAL` mode, `FTS5`, `sqlite-vec`), plus optional Qdrant backend (`VECTOR_STORE=qdrant`).
+  - Context-Enriched Chunks: Prepends `Title > Heading | one-line summary` before embedding and FTS5 indexing.
+  - Low-Match Gate (`g4d` logistic gate): Abstains with `"Low match"` and closest IDs when query cosine, term coverage, and BM25 signals are weak.
+- **Security & Privacy**:
+  - **Bearer Auth**: 32-byte random token stored only as a SHA-256 hash (`data/token.sha256`).
+  - **Host & Origin Allowlist**: Rejects unexpected `Host` or `Origin` headers with `403`.
+  - **Secret Filter**: Rejects passwords, API keys, private key blocks, JWTs, credit card numbers, and national ID patterns in titles, tags, and markdown.
+  - **Hardened Rate Limiter**: Token-bucket per-IP (pre-auth) and per-token (post-auth) limits, `RATE_BURST`, `10/min` failed-auth per-IP limit, bounded bucket map (`10,000` cap + 10-minute idle TTL), `Retry-After` on `429`, and `TRUST_PROXY=0` by default (ignores `X-Forwarded-For` unless explicitly enabled).
+  - **Multi-User Isolation**: `user_id` scoping on SQLite queries and Qdrant payload filters.
+- **Bulk Importer & Offline Audit**:
+  - `import <dir> --audit` scans Markdown exports for secret-like patterns and excluded headings without opening SQLite or loading ML models.
+  - `import <dir> --apply` performs incremental hash-checked upserts, strips Notion 32-hex ID suffixes, and skips configurable headings (`IMPORT_EXCLUDE_HEADINGS`).
+
+## Quickstart
+
+### Prerequisites
+
+- Rust toolchain (`edition = 2024`, e.g. `rustc 1.85+`)
+- C/C++ build tools and `pkg-config` for bundled SQLite / ONNX dependencies
+
+### Build & Initialize Token
+
+```bash
+cargo build --release
+./target/release/second-brain init-token
+```
+
+`init-token` prints the generated bearer token once to your terminal and stores only its SHA-256 hash in `DATA_DIR/token.sha256`.
+
+### Run the Server
+
+```bash
+BIND_ADDR=127.0.0.1:8000 \
+ALLOWED_HOSTS=127.0.0.1,localhost \
+DATA_DIR=./data \
+MODEL_CACHE_DIR=./data/models \
+./target/release/second-brain serve
+```
+
+Or use the included helper script:
+
+```bash
+./start.sh
+```
+
+### CLI Subcommands
+
+- `serve` (default) — Start the Streamable HTTP MCP server.
+- `init-token` — Generate and store a new bearer token hash (if none exists).
+- `rotate-token` — Replace the stored bearer token hash.
+- `import <export_dir> [--user <id>] [--audit] [--apply]` — Audit or import a directory of Markdown notes (dry-run by default).
+- `reindex [--user <id>]` — Re-embed all active notes in SQLite after switching `EMBED_MODEL`.
+
+## Configuration
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `BIND_ADDR` | `127.0.0.1:8000` | Listen address |
+| `DATA_DIR` | `./data` | Directory for `memory.db` and `token.sha256` |
+| `MODEL_CACHE_DIR` | `$DATA_DIR/models` | Local cache for ONNX embedding/reranker models |
+| `ALLOWED_HOSTS` | `127.0.0.1,localhost` | Comma-separated allowed `Host` / `Origin` values |
+| `EMBED_MODEL` | `bge-small` | Embedding model (`bge-small`, `bge-base`, `embeddinggemma`) |
+| `SEARCH_MODE` | `hybrid` | Retrieval mode (`hybrid`, `vector`, `fts`) |
+| `GATE_TYPE` | `g4d` | Low-match gate (`g4d`, `g4b`, `raw`) |
+| `LOW_MATCH_THRESHOLD` | `0.85` (raw: `0.15`) | Gate threshold for `"Low match"` abstention |
+| `CHUNK_CONTEXT` | `1` | Prepend `Title > Heading \| summary` to chunks |
+| `RATE_LIMIT_PER_MIN` | `60` | Per-IP / per-token requests per minute (`0` disables) |
+| `RATE_BURST` | `30` | Token-bucket burst capacity |
+| `TRUST_PROXY` | `0` | Set `1` only behind a trusted reverse proxy (`X-Forwarded-For`) |
+| `IMPORT_EXCLUDE_HEADINGS` | `change log,changelog` | Comma-separated heading substrings skipped on import |
+| `VECTOR_STORE` | `sqlite` | Vector backend (`sqlite` or `qdrant`) |
+
+## Testing & Sample Evaluation
+
+Run the Rust integration tests:
+
+```bash
+cargo test
+```
+
+Run the 27-check HTTP & security safety suite (starts a temporary server on `127.0.0.1`):
+
+```bash
+python3 eval/run_safety.py
+```
+
+Try the end-to-end importer and evaluation on the included synthetic sample notes:
+
+```bash
+./target/release/second-brain import examples/sample_notes --audit
+EXPORT_DIR=./examples/sample_notes python3 eval/run_real_eval.py \
+  --variant B --golden eval/sample/golden_sample.csv --split sample --gate-type raw --thresh 0.15
+```
+
+## License
+
+Licensed under the **Apache License, Version 2.0** (see [LICENSE](LICENSE)).
+
+### Dependency License Audit
+
+An automated `cargo metadata --format-version 1` audit across all 432 workspace and transitive crates shows only permissive and weak-copyleft licenses (`MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `Unicode-3.0`, `Unlicense`, `CC0-1.0`, `CDLA-Permissive-2.0`, `MPL-2.0`, and `r-efi` dual/tri-licensed `MIT OR Apache-2.0 OR LGPL-2.1-or-later`), with zero GPL-only, AGPL-only, or unknown-license dependencies.
