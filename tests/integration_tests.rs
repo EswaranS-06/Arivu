@@ -66,6 +66,7 @@ fn test_config_for_user(data_dir: PathBuf, user_id: &str) -> Arc<AppConfig> {
         gate_cov: 0.50,
         gate_bm25: 0.50,
         gate_w: [-4.0, 5.0, 2.5, 1.5],
+        gate_soft: false,
         embed_batch: 16,
         embed_sort: false,
         import_terms: false,
@@ -1160,6 +1161,93 @@ async fn f1_audit_whole_note_and_excluded_sections() {
     assert!(rep.added.contains(&"Case F Clean".to_string()));
     // C, D, E had secrets in their only included sections -> skipped
     assert_eq!(rep.secret_skipped_notes.len(), 3);
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn f3_soft_gate_behavior_and_empty_store() {
+    // 1. Empty store with GATE_SOFT=1 must still return "No match."
+    let (dir_empty, storage_empty) = temp_db("f3_soft_empty");
+    let mut cfg_empty = (*test_config(dir_empty.clone())).clone();
+    cfg_empty.search_mode = "hybrid".to_string();
+    cfg_empty.gate_type = "g4d".to_string();
+    cfg_empty.low_match_threshold = 0.99;
+    cfg_empty.gate_soft = true;
+    let svc_empty = MemoryService::new(storage_empty, models(), Arc::new(cfg_empty), None);
+    let r_empty = extract_text(
+        svc_empty
+            .memory_search(Parameters(SearchParams {
+                query: "completely unrelated sourdough recipe".to_string(),
+                limit: 3,
+            }))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(r_empty, "No match.");
+    let _ = std::fs::remove_dir_all(dir_empty);
+
+    // 2. Non-empty store: GATE_SOFT=0 returns "Low match. Closest ids: ..." vs GATE_SOFT=1 returns single "weak | id | title | ..."
+    let (dir, storage) = temp_db("f3_soft_nonempty");
+    let mut cfg_hard = (*test_config(dir.clone())).clone();
+    cfg_hard.search_mode = "hybrid".to_string();
+    cfg_hard.gate_type = "g4d".to_string();
+    cfg_hard.low_match_threshold = 0.9999; // force gate rejection
+    cfg_hard.gate_soft = false;
+
+    let svc_hard = MemoryService::new(
+        Arc::clone(&storage),
+        models(),
+        Arc::new(cfg_hard.clone()),
+        None,
+    );
+    svc_hard
+        .memory_save(Parameters(SaveParams {
+            id: None,
+            supersedes: None,
+            source: None,
+            title: "Rust Ownership".to_string(),
+            markdown: "# Borrowing\nEach value in Rust has a single owner at a time.".to_string(),
+            note_type: "note".to_string(),
+            tags: vec![],
+        }))
+        .await
+        .unwrap();
+
+    let r_hard = extract_text(
+        svc_hard
+            .memory_search(Parameters(SearchParams {
+                query: "quantum entanglement teleportation".to_string(),
+                limit: 3,
+            }))
+            .await
+            .unwrap(),
+    );
+    assert!(
+        r_hard.starts_with("Low match. Closest ids:"),
+        "got: {r_hard}"
+    );
+
+    let mut cfg_soft = cfg_hard;
+    cfg_soft.gate_soft = true;
+    let svc_soft = MemoryService::new(storage, models(), Arc::new(cfg_soft), None);
+    let r_soft = extract_text(
+        svc_soft
+            .memory_search(Parameters(SearchParams {
+                query: "quantum entanglement teleportation".to_string(),
+                limit: 3,
+            }))
+            .await
+            .unwrap(),
+    );
+    assert!(r_soft.starts_with("weak | "), "got: {r_soft}");
+    assert_eq!(r_soft.lines().count(), 1);
+    assert!(r_soft.contains("Rust Ownership"));
+    assert!(
+        r_soft.len() / 4 <= 45,
+        "weak hit too long: {}",
+        r_soft.len()
+    );
 
     let _ = std::fs::remove_dir_all(dir);
 }
