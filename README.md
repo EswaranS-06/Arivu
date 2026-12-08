@@ -1,14 +1,16 @@
 # Arivu
 
-**Arivu** is a fast, local-first personal memory [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server written in Rust. It exposes 5 compact MCP tools over Streamable HTTP for saving, searching, reading, updating, and archiving markdown notes—designed for low RAM usage, high retrieval accuracy, and minimal token overhead for calling AI agents.
+**Arivu** is a fast, local-first personal memory [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server written in Rust. It exposes 5 compact MCP tools over Streamable HTTP for saving/updating, searching, reading, listing, and archiving markdown notes—designed for low RAM usage, high retrieval accuracy, and minimal token overhead for calling AI agents.
+
+**Status:** Phases A–F complete; ready for fresh-VM rebuild and outside verification (see [`docs/HANDOFF.md`](docs/HANDOFF.md), [`docs/REBUILD.md`](docs/REBUILD.md), and [`docs/PHASES.md`](docs/PHASES.md)).
 
 ## Features
 
 - **5-Tool Compact MCP Surface** (Streamable HTTP on `/mcp` and `/mcp/`):
-  - `memory_save` — Save or update a markdown note by title, chunked by heading (`~400` tokens), with context-enriched embeddings and secret rejection.
-  - `memory_search` — Hybrid retrieval (FTS5 BM25 + dense vector search merged via RRF + cross-encoder reranking + low-match gating) returning compact one-line summaries (`id | title | summary | ~tokens`).
+  - `memory_save` — Save or update a markdown note by title (preserving previous versions in `note_history`), chunked by heading (`~400` tokens), with context-enriched embeddings and secret rejection.
+  - `memory_search` — Hybrid retrieval (FTS5 BM25 + dense vector search merged via RRF + optional cross-encoder reranking + low-match gating) returning compact one-line summaries (`id | title | summary | ~tokens`).
   - `memory_get` — Fetch a note or a single `#` heading section, capped at `1000` tokens with a `truncated` flag.
-  - `memory_update` — Update a note while preserving previous versions in `note_history`.
+  - `memory_recent` — List recent active notes.
   - `memory_forget` — Soft-archive a note so it is hidden from search without deleting history.
 - **Hybrid Retrieval & Low-Match Gate**:
   - Embeddings: `Xenova/bge-small-en-v1.5` (384-d) via `fastembed` / ONNX Runtime (with optional `bge-base` or `embeddinggemma` support).
@@ -68,22 +70,32 @@ Or use the included helper script:
 
 ## Configuration
 
-| Variable | Default | Description |
+See [`.env.example`](.env.example) for a full template and [`docs/HANDOFF.md`](docs/HANDOFF.md) for all environment variables. Recommended search/gate settings: `SEARCH_MODE=hybrid`, `GATE_TYPE=g4d`, `LOW_MATCH_THRESHOLD=0.90`, `GATE_SOFT=1`.
+
+| Variable | Code Default | Description |
 | --- | --- | --- |
 | `BIND_ADDR` | `127.0.0.1:8000` | Listen address |
 | `DATA_DIR` | `./data` | Directory for `memory.db` and `token.sha256` |
 | `MODEL_CACHE_DIR` | `$DATA_DIR/models` | Local cache for ONNX embedding/reranker models |
-| `ALLOWED_HOSTS` | `127.0.0.1,localhost` | Comma-separated allowed `Host` / `Origin` values |
+| `ALLOWED_HOSTS` | `127.0.0.1:8000,localhost:8000,127.0.0.1,localhost` | Comma-separated allowed `Host` / `Origin` values |
 | `EMBED_MODEL` | `bge-small` | Embedding model (`bge-small`, `bge-base`, `embeddinggemma`) |
-| `SEARCH_MODE` | `hybrid` | Retrieval mode (`hybrid`, `vector`, `fts`) |
-| `GATE_TYPE` | `g4d` | Low-match gate (`g4d`, `g4b`, `raw`) |
-| `LOW_MATCH_THRESHOLD` | `0.85` (raw: `0.15`) | Gate threshold for `"Low match"` abstention |
+| `SEARCH_MODE` | `hybrid_rerank` | Retrieval mode (`hybrid` recommended, `hybrid_rerank`, `vector`, `keyword`) |
+| `GATE_TYPE` | `raw` | Low-match gate (`g4d` recommended, `g4b`, `raw`, `g0`) |
+| `LOW_MATCH_THRESHOLD` | `0.15` | Gate threshold (`0.90` recommended with `g4d`) |
+| `GATE_SOFT` | `0` | `1` (recommended) returns compact `weak \| ...` on low-confidence hits |
 | `CHUNK_CONTEXT` | `1` | Prepend `Title > Heading \| summary` to chunks |
 | `RATE_LIMIT_PER_MIN` | `60` | Per-IP / per-token requests per minute (`0` disables) |
 | `RATE_BURST` | `30` | Token-bucket burst capacity |
 | `TRUST_PROXY` | `0` | Set `1` only behind a trusted reverse proxy (`X-Forwarded-For`) |
 | `IMPORT_EXCLUDE_HEADINGS` | `change log,changelog` | Comma-separated heading substrings skipped on import |
 | `VECTOR_STORE` | `sqlite` | Vector backend (`sqlite` or `qdrant`) |
+
+## Documentation
+
+- [`docs/HANDOFF.md`](docs/HANDOFF.md) — Architecture, 5 MCP tools, all env variables, eval numbers (Phases A–F), decisions, known issues, and next steps.
+- [`docs/REBUILD.md`](docs/REBUILD.md) — Step-by-step guide to rebuild Arivu from an empty Ubuntu VM.
+- [`docs/PHASES.md`](docs/PHASES.md) — Summary of Phases A–F.
+- [`eval/OUTSIDE_TEST.md`](eval/OUTSIDE_TEST.md) — Local and outside HTTPS curl checks.
 
 ## Testing & Sample Evaluation
 
