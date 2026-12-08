@@ -36,7 +36,8 @@ if [[ "${1:-}" == "--check" ]]; then
   DATA_DIR="${CHK_DIR}" \
   SEARCH_MODE="${SEARCH_MODE:-hybrid}" \
   GATE_TYPE="${GATE_TYPE:-g4d}" \
-  LOW_MATCH_THRESHOLD="${LOW_MATCH_THRESHOLD:-0.85}" \
+  LOW_MATCH_THRESHOLD="${LOW_MATCH_THRESHOLD:-0.90}" \
+  GATE_SOFT="${GATE_SOFT:-1}" \
   GATE_W="${GATE_W:--4.0,5.0,2.5,1.5}" \
   "${WORK_DIR}/target/release/second-brain" serve > "${CHK_DIR}/server.log" 2>&1 &
   CHK_PID=$!
@@ -136,12 +137,19 @@ cd "${LIVE_DIR}"
 export ALLOWED_HOSTS
 export SEARCH_MODE="${SEARCH_MODE:-hybrid}"
 export GATE_TYPE="${GATE_TYPE:-g4d}"
-export LOW_MATCH_THRESHOLD="${LOW_MATCH_THRESHOLD:-0.85}"
+export LOW_MATCH_THRESHOLD="${LOW_MATCH_THRESHOLD:-0.90}"
+export GATE_SOFT="${GATE_SOFT:-1}"
 export GATE_W="${GATE_W:--4.0,5.0,2.5,1.5}"
 export CHUNK_TOKENS="${CHUNK_TOKENS:-400}"
+export CHUNK_CONTEXT="${CHUNK_CONTEXT:-1}"
+export EMBED_MODEL="${EMBED_MODEL:-bge-small}"
 export EMBED_BATCH="${EMBED_BATCH:-16}"
 export EMBED_SORT="${EMBED_SORT:-1}"
+export IMPORT_EXCLUDE_HEADINGS="${IMPORT_EXCLUDE_HEADINGS:-change log,changelog}"
 export IMPORT_TERMS="${IMPORT_TERMS:-0}"
+export RATE_LIMIT_PER_MIN="${RATE_LIMIT_PER_MIN:-60}"
+export RATE_BURST="${RATE_BURST:-30}"
+export TRUST_PROXY="${TRUST_PROXY:-0}"
 setsid ./start.sh >> "${LIVE_DIR}/data/server.log" 2>&1 < /dev/null &
 sleep 3
 
