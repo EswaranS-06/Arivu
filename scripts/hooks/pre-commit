@@ -10,6 +10,8 @@ fi
 printf '%s\n' "$STAGED_FILES" | while IFS= read -r f; do
   [ -z "$f" ] && continue
   case "$f" in
+    eval/golden_real.example.csv|.env.example)
+      ;;
     data/*|*/data/*|*.db|*.db-wal|*.db-shm|*.sqlite*|token*|*.sha256|eval/golden_real*|eval/*questions.txt|*REPORT*.md|eval/PROGRESS.md|*.zip|*.tar.gz|*.tgz|target/*|*/target/*|.env|.env.*|*.pem|*.key)
       echo "BLOCKED ($f): forbidden path pattern" >&2
       exit 1

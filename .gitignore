@@ -12,6 +12,7 @@ token*
 *.sha256
 .env
 .env.*
+!.env.example
 *.pem
 *.key
 *.log
@@ -26,6 +27,7 @@ qdrant-data/
 *.tgz
 backup-*
 eval/golden_real*.csv
+!eval/golden_real.example.csv
 eval/*questions.txt
 eval/*REPORT*.md
 eval/PROGRESS.md
