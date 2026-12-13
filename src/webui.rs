@@ -571,7 +571,14 @@ async fn api_import_preview(
                     .map_err(|e| format!("UTF-8 decode error: {e}")),
                 "docx" => extract_docx_text(&bytes),
                 "pdf" => {
-                    run_cli_extractor("pdftotext", &[temp_file.to_string_lossy().as_ref(), "-"])
+                    let pdftotext_res = run_cli_extractor(
+                        "pdftotext",
+                        &[temp_file.to_string_lossy().as_ref(), "-"],
+                    );
+                    match pdftotext_res {
+                        Ok(t) if !t.trim().is_empty() => Ok(t),
+                        _ => extract_scanned_pdf(&temp_file, &temp_dir),
+                    }
                 }
                 "png" | "jpg" | "jpeg" | "webp" | "tif" | "tiff" | "bmp" => run_cli_extractor(
                     "tesseract",
@@ -750,6 +757,40 @@ async fn api_import_cancel(
         let _ = std::fs::remove_dir_all(dir);
     }
     Json(serde_json::json!({ "ok": true })).into_response()
+}
+
+fn extract_scanned_pdf(pdf_path: &std::path::Path, temp_dir: &std::path::Path) -> Result<String, String> {
+    let prefix = temp_dir.join("pdf_page");
+    let prefix_str = prefix.to_string_lossy().to_string();
+    let pdf_str = pdf_path.to_string_lossy().to_string();
+    let _ = run_cli_extractor("pdftoppm", &["-png", &pdf_str, &prefix_str])?;
+    let mut pages: Vec<std::path::PathBuf> = std::fs::read_dir(temp_dir)
+        .map_err(|e| format!("read_dir failed: {e}"))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("pdf_page") && n.ends_with(".png"))
+        })
+        .collect();
+    pages.sort();
+    let mut combined = String::new();
+    for page in pages {
+        if let Ok(text) = run_cli_extractor("tesseract", &[page.to_string_lossy().as_ref(), "stdout"]) {
+            if !text.trim().is_empty() {
+                if !combined.is_empty() {
+                    combined.push_str("\n\n");
+                }
+                combined.push_str(text.trim());
+            }
+        }
+        let _ = std::fs::remove_file(&page);
+    }
+    if combined.trim().is_empty() {
+        Err("scanned PDF OCR produced no text".to_string())
+    } else {
+        Ok(combined)
+    }
 }
 
 fn run_cli_extractor(bin: &str, args: &[&str]) -> Result<String, String> {

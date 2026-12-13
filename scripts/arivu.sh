@@ -180,7 +180,7 @@ cmd_uninstall() {
     shift
   done
 
-  if systemctl list-unit-files | grep -q "^${SERVICE_NAME}\.service"; then
+  if grep -q "^${SERVICE_NAME}\.service" < <(systemctl list-unit-files); then
     systemctl stop "$SERVICE_NAME" || true
     systemctl disable "$SERVICE_NAME" || true
   fi
