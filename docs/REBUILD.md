@@ -11,7 +11,7 @@ sudo apt-get install -y build-essential pkg-config libssl-dev python3 git curl s
 
 ## 2. Install Rust Toolchain
 
-Arivu uses Rust `edition = 2024` (requires `rustc 1.85+`; tested on `rustc 1.99.0`):
+Arivu uses Rust `edition = 2024` (requires `rustc 1.92+`):
 
 ```bash
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y

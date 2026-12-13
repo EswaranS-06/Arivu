@@ -58,22 +58,31 @@ verify_sha256() {
 }
 
 main() {
-  need_cmd curl
+  from_dir=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --from)
+        [ $# -ge 2 ] || err "--from requires a directory argument"
+        from_dir="$2"
+        shift 2
+        ;;
+      -h|--help)
+        echo "Usage: $0 [--from <local_dir>]"
+        exit 0
+        ;;
+      *)
+        err "Unknown argument: $1"
+        ;;
+    esac
+  done
+
   need_cmd tar
   need_cmd awk
 
   detect_os >/dev/null
   target="$(detect_target)"
 
-  if [ "$VERSION" = "latest" ]; then
-    base_url="https://github.com/${REPO}/releases/latest/download"
-  else
-    base_url="https://github.com/${REPO}/releases/download/${VERSION}"
-  fi
-
   archive_name="${BIN_NAME}-${target}.tar.gz"
-  url="${base_url}/${archive_name}"
-  sha_url="${url}.sha256"
 
   tmpdir="$(mktemp -d)"
   trap 'rm -rf "$tmpdir"' EXIT
@@ -81,14 +90,40 @@ main() {
   archive="${tmpdir}/${archive_name}"
   sha_file="${tmpdir}/${archive_name}.sha256"
 
-  log "Downloading ${url}"
-  curl -fsSL "$url" -o "$archive"
-  log "Downloading ${sha_url}"
-  curl -fsSL "$sha_url" -o "$sha_file"
+  if [ -n "$from_dir" ]; then
+    [ -d "$from_dir" ] || err "Local directory not found: $from_dir"
+    if [ -f "${from_dir}/${archive_name}" ]; then
+      cp "${from_dir}/${archive_name}" "$archive"
+      if [ -f "${from_dir}/${archive_name}.sha256" ]; then
+        cp "${from_dir}/${archive_name}.sha256" "$sha_file"
+        verify_sha256 "$archive" "$sha_file"
+      fi
+      tar -xzf "$archive" -C "$tmpdir"
+    elif [ -f "${from_dir}/${BIN_NAME}" ]; then
+      cp "${from_dir}/${BIN_NAME}" "${tmpdir}/${BIN_NAME}"
+    else
+      err "Neither ${archive_name} nor ${BIN_NAME} found in ${from_dir}"
+    fi
+  else
+    need_cmd curl
+    if [ "$VERSION" = "latest" ]; then
+      base_url="https://github.com/${REPO}/releases/latest/download"
+    else
+      base_url="https://github.com/${REPO}/releases/download/${VERSION}"
+    fi
 
-  verify_sha256 "$archive" "$sha_file"
+    url="${base_url}/${archive_name}"
+    sha_url="${url}.sha256"
 
-  tar -xzf "$archive" -C "$tmpdir"
+    log "Downloading ${url}"
+    curl -fsSL "$url" -o "$archive"
+    log "Downloading ${sha_url}"
+    curl -fsSL "$sha_url" -o "$sha_file"
+
+    verify_sha256 "$archive" "$sha_file"
+
+    tar -xzf "$archive" -C "$tmpdir"
+  fi
   [ -f "${tmpdir}/${BIN_NAME}" ] || err "Archive did not contain ${BIN_NAME}"
 
   dest="${INSTALL_DIR}/${BIN_NAME}"

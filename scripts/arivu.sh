@@ -14,6 +14,14 @@ ENV_FILE="${ARIVU_ENV_FILE:-$CONFIG_DIR/arivu.env}"
 SERVICE_FILE="${ARIVU_SERVICE_FILE:-/etc/systemd/system/${SERVICE_NAME}.service}"
 REPO="${ARIVU_REPO:-EswaranS-06/Arivu}"
 
+ARIVU_TMPDIR=""
+
+cleanup_tmpdir() {
+  if [ -n "${ARIVU_TMPDIR:-}" ] && [ -d "$ARIVU_TMPDIR" ]; then
+    rm -rf "$ARIVU_TMPDIR"
+  fi
+}
+
 log() {
   printf '[arivu] %s\n' "$*"
 }
@@ -230,8 +238,27 @@ cmd_logs() {
 
 cmd_update() {
   require_root "$@"
-  local version="${1:-latest}"
-  local target url sha_url tmpdir archive sha_file backup
+  local version="latest"
+  local from_dir=""
+
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --from)
+        if [ $# -lt 2 ]; then
+          err "--from requires a directory argument"
+          exit 1
+        fi
+        from_dir="$2"
+        shift 2
+        ;;
+      *)
+        version="$1"
+        shift
+        ;;
+    esac
+  done
+
+  local target url sha_url archive sha_file backup archive_name
 
   if [ ! -f "$BIN_PATH" ]; then
     err "Existing binary not found at $BIN_PATH"
@@ -239,28 +266,57 @@ cmd_update() {
   fi
 
   target="$(detect_target)"
-  if [ "$version" = "latest" ]; then
-    url="https://github.com/${REPO}/releases/latest/download/second-brain-${target}.tar.gz"
-    sha_url="${url}.sha256"
+  archive_name="second-brain-${target}.tar.gz"
+
+  ARIVU_TMPDIR="$(mktemp -d)"
+  trap cleanup_tmpdir EXIT
+
+  archive="$ARIVU_TMPDIR/second-brain.tar.gz"
+  sha_file="$ARIVU_TMPDIR/second-brain.tar.gz.sha256"
+
+  if [ -n "$from_dir" ]; then
+    if [ ! -d "$from_dir" ]; then
+      err "Local directory not found: $from_dir"
+      exit 1
+    fi
+    if [ -f "$from_dir/$archive_name" ]; then
+      cp "$from_dir/$archive_name" "$archive"
+      if [ -f "$from_dir/${archive_name}.sha256" ]; then
+        cp "$from_dir/${archive_name}.sha256" "$sha_file"
+        verify_sha256 "$archive" "$sha_file"
+      fi
+      tar -xzf "$archive" -C "$ARIVU_TMPDIR"
+    elif [ -f "$from_dir/second-brain" ]; then
+      cp "$from_dir/second-brain" "$ARIVU_TMPDIR/second-brain"
+    else
+      err "Neither $archive_name nor second-brain binary found in $from_dir"
+      exit 1
+    fi
   else
-    url="https://github.com/${REPO}/releases/download/${version}/second-brain-${target}.tar.gz"
-    sha_url="${url}.sha256"
+    if [ "$version" = "latest" ]; then
+      url="https://github.com/${REPO}/releases/latest/download/${archive_name}"
+      sha_url="${url}.sha256"
+    else
+      url="https://github.com/${REPO}/releases/download/${version}/${archive_name}"
+      sha_url="${url}.sha256"
+    fi
+
+    log "Downloading $url"
+    if ! curl -fsSL "$url" -o "$archive"; then
+      err "Failed to download release from $url (404 Not Found or network error). Verify version '$version' exists, or use: $(basename "$0") update --from <local_dir>"
+      exit 1
+    fi
+    if ! curl -fsSL "$sha_url" -o "$sha_file"; then
+      err "Failed to download checksum from $sha_url (404 Not Found or network error)."
+      exit 1
+    fi
+    verify_sha256 "$archive" "$sha_file"
+
+    tar -xzf "$archive" -C "$ARIVU_TMPDIR"
   fi
 
-  tmpdir="$(mktemp -d)"
-  trap 'rm -rf "$tmpdir"' EXIT
-
-  archive="$tmpdir/second-brain.tar.gz"
-  sha_file="$tmpdir/second-brain.tar.gz.sha256"
-
-  log "Downloading $url"
-  curl -fsSL "$url" -o "$archive"
-  curl -fsSL "$sha_url" -o "$sha_file"
-  verify_sha256 "$archive" "$sha_file"
-
-  tar -xzf "$archive" -C "$tmpdir"
-  if [ ! -f "$tmpdir/second-brain" ]; then
-    err "Downloaded archive did not contain second-brain binary"
+  if [ ! -f "$ARIVU_TMPDIR/second-brain" ]; then
+    err "Update source did not contain second-brain binary"
     exit 1
   fi
 
@@ -276,7 +332,7 @@ cmd_update() {
     exit 1
   }
 
-  install -m 755 "$tmpdir/second-brain" "$BIN_PATH" || rollback
+  install -m 755 "$ARIVU_TMPDIR/second-brain" "$BIN_PATH" || rollback
   if ! systemctl restart "$SERVICE_NAME"; then
     rollback
   fi
@@ -301,7 +357,7 @@ Commands:
   restart            Restart the $SERVICE_NAME service
   status             Show systemd service status
   logs               Follow journald logs for $SERVICE_NAME
-  update [version]   Download release, verify SHA256, backup binary, restart, rollback on failure
+  update [version | --from <dir>]   Update binary from GitHub release or local directory, with rollback on failure
 EOF
 }
 
