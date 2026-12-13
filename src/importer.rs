@@ -57,19 +57,63 @@ fn hash_suffix_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"\s+[0-9a-fA-F]{32}$").expect("valid hash regex"))
 }
 
-pub fn clean_notion_title(stem: &str, rel_path: &str, seen_lower: &HashSet<String>) -> String {
-    let raw = hash_suffix_re().replace(stem, "").trim().to_string();
-    let low = raw.to_ascii_lowercase();
-    let is_lookup = rel_path.contains("Memory Lookup/");
-    if seen_lower.contains(&low) {
-        if is_lookup {
-            format!("{raw} (Lookup)")
-        } else {
-            format!("{raw} (2)")
+fn extract_heading_title(raw_md: &str) -> Option<String> {
+    for line in raw_md.lines() {
+        if let Some(rest) = line.trim().strip_prefix("# ") {
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() {
+                let truncated: String = trimmed.chars().take(60).collect();
+                let clean = truncated.trim_end().to_string();
+                if !clean.is_empty() {
+                    return Some(clean);
+                }
+            }
         }
-    } else {
-        raw
     }
+    None
+}
+
+pub fn clean_notion_title(stem: &str, rel_path: &str, seen_lower: &HashSet<String>) -> String {
+    let mut raw = hash_suffix_re().replace(stem, "").trim().to_string();
+    if raw.is_empty() {
+        raw = "Untitled".to_string();
+    }
+    let low = raw.to_ascii_lowercase();
+    if !seen_lower.contains(&low) {
+        return raw;
+    }
+    if rel_path.contains("Memory Lookup/") {
+        let candidate = format!("{raw} (Lookup)");
+        if !seen_lower.contains(&candidate.to_ascii_lowercase()) {
+            return candidate;
+        }
+    }
+    let mut n = 2usize;
+    loop {
+        let candidate = format!("{raw} ({n})");
+        if !seen_lower.contains(&candidate.to_ascii_lowercase()) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+fn resolve_note_title(
+    path: &Path,
+    rel_path: &str,
+    raw_md: &str,
+    seen_lower: &HashSet<String>,
+) -> (String, String) {
+    let effective_stem = match path.file_stem().and_then(|s| s.to_str()) {
+        Some(s) if !hash_suffix_re().replace(s, "").trim().is_empty() => s.to_string(),
+        _ => extract_heading_title(raw_md).unwrap_or_else(|| "Untitled".to_string()),
+    };
+    let base_title = hash_suffix_re()
+        .replace(&effective_stem, "")
+        .trim()
+        .to_ascii_lowercase();
+    let title = clean_notion_title(&effective_stem, rel_path, seen_lower);
+    (title, base_title)
 }
 
 pub fn filter_sections_for_import(
@@ -464,12 +508,11 @@ pub async fn run_import(
             .unwrap_or(path)
             .to_string_lossy()
             .replace('\\', "/");
-        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-        let title = clean_notion_title(stem, &rel, &seen_titles);
-        seen_titles.insert(title.to_ascii_lowercase());
-
         let raw_md =
             std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        let (title, base_title) = resolve_note_title(path, &rel, &raw_md, &seen_titles);
+        seen_titles.insert(title.to_ascii_lowercase());
+
         let scanned = scan_raw_note_sections(&title, &raw_md, &config.import_exclude_headings);
         let had_secret_secs = !scanned.rejected_sections.is_empty();
         report.changelog_sections_skipped += scanned.excluded_sections_skipped;
@@ -487,10 +530,6 @@ pub async fn run_import(
             continue;
         }
 
-        let base_title = hash_suffix_re()
-            .replace(stem, "")
-            .trim()
-            .to_ascii_lowercase();
         let meta = meta_map.get(&base_title);
         let note_type = meta
             .map(|m| m.note_type.clone())
@@ -645,14 +684,10 @@ pub fn run_audit(export_dir: &Path, exclude_headings: &[String]) -> Result<Audit
             .unwrap_or(path)
             .to_string_lossy()
             .replace('\\', "/");
-        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-        let title = clean_notion_title(stem, &rel, &seen_titles);
+        let raw_md =
+            std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        let (title, base_title) = resolve_note_title(path, &rel, &raw_md, &seen_titles);
         seen_titles.insert(title.to_ascii_lowercase());
-
-        let base_title = hash_suffix_re()
-            .replace(stem, "")
-            .trim()
-            .to_ascii_lowercase();
         let tags = meta_map
             .get(&base_title)
             .map(|m| m.tags.clone())

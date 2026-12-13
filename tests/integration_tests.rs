@@ -1251,3 +1251,71 @@ async fn f3_soft_gate_behavior_and_empty_store() {
 
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn importer_bad_filename_duplicates_and_reimport_no_changes() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let (dir, storage) = temp_db("importer_edge_cases");
+    let exp_dir = dir.join("export");
+    std::fs::create_dir_all(exp_dir.join("sub1")).unwrap();
+    std::fs::create_dir_all(exp_dir.join("sub2")).unwrap();
+
+    // 1. Non-UTF-8 file name with a long `# ` heading (> 60 chars)
+    let bad_name_1 = std::ffi::OsStr::from_bytes(b"bad_\xff_note.md");
+    let long_heading = "This Is A Very Long Heading That Should Be Truncated At Sixty Characters";
+    assert!(long_heading.chars().count() > 60);
+    std::fs::write(
+        exp_dir.join(bad_name_1),
+        format!("# {long_heading}\nBody for non-utf8 note with heading.\n"),
+    )
+    .unwrap();
+
+    // 2. Non-UTF-8 file name with no `# ` heading -> "Untitled"
+    let bad_name_2 = std::ffi::OsStr::from_bytes(b"bad_\xfe_no_heading.md");
+    std::fs::write(exp_dir.join(bad_name_2), "Just plain body text without heading.\n").unwrap();
+
+    // 3. Three files with the same title -> "Shared", "Shared (2)", "Shared (3)"
+    std::fs::write(exp_dir.join("Shared 11111111111111111111111111111111.md"), "# Shared\nFirst copy.\n").unwrap();
+    std::fs::write(exp_dir.join("sub1/Shared 22222222222222222222222222222222.md"), "# Shared\nSecond copy.\n").unwrap();
+    std::fs::write(exp_dir.join("sub2/Shared 33333333333333333333333333333333.md"), "# Shared\nThird copy.\n").unwrap();
+
+    let cfg = test_config(dir.clone());
+    let expected_heading: String = long_heading.chars().take(60).collect::<String>().trim_end().to_string();
+
+    // Audit check
+    let audit = second_brain::importer::run_audit(&exp_dir, &cfg.import_exclude_headings).unwrap();
+    assert_eq!(audit.total_md_files, 5);
+    assert_eq!(audit.secret_notes.len(), 0);
+
+    // Dry run check
+    let dry = second_brain::importer::run_import(&exp_dir, "default", false, &cfg, None)
+        .await
+        .unwrap();
+    assert!(dry.dry_run);
+    assert_eq!(dry.added.len(), 5);
+    assert!(dry.added.contains(&expected_heading));
+    assert!(dry.added.contains(&"Untitled".to_string()));
+    assert!(dry.added.contains(&"Shared".to_string()));
+    assert!(dry.added.contains(&"Shared (2)".to_string()));
+    assert!(dry.added.contains(&"Shared (3)".to_string()));
+
+    // Apply check
+    let m = models();
+    let apply1 = second_brain::importer::run_import(&exp_dir, "default", true, &cfg, Some(&m))
+        .await
+        .unwrap();
+    assert!(!apply1.dry_run);
+    assert_eq!(apply1.added, dry.added);
+
+    // Re-import with no changes -> all 5 skipped, 0 added, 0 updated
+    let apply2 = second_brain::importer::run_import(&exp_dir, "default", true, &cfg, Some(&m))
+        .await
+        .unwrap();
+    assert_eq!(apply2.added.len(), 0);
+    assert_eq!(apply2.updated.len(), 0);
+    assert_eq!(apply2.skipped.len(), 5);
+
+    drop(storage);
+    let _ = std::fs::remove_dir_all(dir);
+}
