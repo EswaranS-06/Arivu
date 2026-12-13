@@ -429,6 +429,27 @@ impl Storage {
             CREATE TABLE IF NOT EXISTS meta (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS lookup_words (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id TEXT NOT NULL DEFAULT 'default',
+                term TEXT NOT NULL,
+                aliases TEXT NOT NULL DEFAULT '[]',
+                meaning TEXT NOT NULL DEFAULT '',
+                linked_note_ids TEXT NOT NULL DEFAULT '[]',
+                updated_at TEXT NOT NULL,
+                UNIQUE(user_id, term)
+            );
+
+            CREATE TABLE IF NOT EXISTS note_links (
+                from_note_id INTEGER NOT NULL,
+                to_note_id INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                score REAL NOT NULL DEFAULT 0.0,
+                origin TEXT NOT NULL DEFAULT 'auto',
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (from_note_id, to_note_id, kind)
             );"
         );
         conn.execute_batch(&ddl)
@@ -482,6 +503,26 @@ impl Storage {
             (
                 "missing_in_export",
                 "ALTER TABLE notes ADD COLUMN missing_in_export INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "next_step",
+                "ALTER TABLE notes ADD COLUMN next_step TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "work_status",
+                "ALTER TABLE notes ADD COLUMN work_status TEXT NOT NULL DEFAULT 'active'",
+            ),
+            (
+                "needs_review",
+                "ALTER TABLE notes ADD COLUMN needs_review INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "created_by",
+                "ALTER TABLE notes ADD COLUMN created_by TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "updated_by",
+                "ALTER TABLE notes ADD COLUMN updated_by TEXT NOT NULL DEFAULT ''",
             ),
         ];
         for (col, sql) in alters {
@@ -1322,4 +1363,283 @@ fn extract_first_section(title: &str, markdown: &str) -> (String, String, bool) 
     }
 
     (sec_name, out.join("\n"), has_more)
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct NoteLinkInfo {
+    pub id: i64,
+    pub title: String,
+    pub kind: String,
+    pub score: f32,
+    pub origin: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct NoteRowFields {
+    pub next_step: String,
+    pub work_status: String,
+    pub needs_review: bool,
+    pub created_by: String,
+    pub updated_by: String,
+}
+
+impl Storage {
+    pub fn upsert_lookup_words(
+        &self,
+        user_id: &str,
+        term: &str,
+        aliases: &[String],
+        note_id: i64,
+    ) -> Result<(), String> {
+        let clean_term = term.trim();
+        if clean_term.is_empty() {
+            return Ok(());
+        }
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().map_err(|_| "db lock poisoned".to_string())?;
+        let existing: Option<(String, String)> = conn
+            .query_row(
+                "SELECT aliases, linked_note_ids FROM lookup_words WHERE user_id = ?1 AND term = ?2",
+                params![user_id, clean_term],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| format!("query lookup_words: {e}"))?;
+
+        let mut merged_aliases: Vec<String> = existing
+            .as_ref()
+            .and_then(|(a, _)| serde_json::from_str(a).ok())
+            .unwrap_or_default();
+        for a in aliases {
+            let t = a.trim();
+            if !t.is_empty() && !merged_aliases.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+                merged_aliases.push(t.to_string());
+            }
+        }
+        let mut merged_ids: Vec<i64> = existing
+            .as_ref()
+            .and_then(|(_, ids)| serde_json::from_str(ids).ok())
+            .unwrap_or_default();
+        if !merged_ids.contains(&note_id) {
+            merged_ids.push(note_id);
+        }
+
+        let aliases_json =
+            serde_json::to_string(&merged_aliases).map_err(|e| format!("serialize aliases: {e}"))?;
+        let ids_json =
+            serde_json::to_string(&merged_ids).map_err(|e| format!("serialize ids: {e}"))?;
+
+        conn.execute(
+            "INSERT INTO lookup_words (user_id, term, aliases, meaning, linked_note_ids, updated_at)
+             VALUES (?1, ?2, ?3, '', ?4, ?5)
+             ON CONFLICT(user_id, term) DO UPDATE SET
+               aliases = excluded.aliases,
+               linked_note_ids = excluded.linked_note_ids,
+               updated_at = excluded.updated_at",
+            params![user_id, clean_term, aliases_json, ids_json, now],
+        )
+        .map_err(|e| format!("upsert lookup_words: {e}"))?;
+        Ok(())
+    }
+
+    pub fn expand_query_with_lookup(
+        &self,
+        user_id: &str,
+        query: &str,
+    ) -> Result<(String, Vec<i64>), String> {
+        let q_low = query.to_ascii_lowercase();
+        let conn = self.conn.lock().map_err(|_| "db lock poisoned".to_string())?;
+        let mut stmt = conn
+            .prepare("SELECT term, aliases, linked_note_ids FROM lookup_words WHERE user_id = ?1")
+            .map_err(|e| format!("prepare lookup_words: {e}"))?;
+        let rows = stmt
+            .query_map(params![user_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|e| format!("query lookup_words: {e}"))?;
+
+        let mut extra_terms: Vec<String> = Vec::new();
+        let mut linked_ids: Vec<i64> = Vec::new();
+        for row in rows {
+            let (term, aliases_json, ids_json) =
+                row.map_err(|e| format!("read lookup_words: {e}"))?;
+            let aliases: Vec<String> = serde_json::from_str(&aliases_json).unwrap_or_default();
+            let ids: Vec<i64> = serde_json::from_str(&ids_json).unwrap_or_default();
+            let term_hit = q_low.contains(&term.to_ascii_lowercase());
+            let alias_hit = aliases
+                .iter()
+                .any(|a| !a.is_empty() && q_low.contains(&a.to_ascii_lowercase()));
+            if term_hit || alias_hit {
+                if !q_low.contains(&term.to_ascii_lowercase()) {
+                    extra_terms.push(term);
+                }
+                for a in aliases {
+                    if !q_low.contains(&a.to_ascii_lowercase()) {
+                        extra_terms.push(a);
+                    }
+                }
+                for id in ids {
+                    if !linked_ids.contains(&id) {
+                        linked_ids.push(id);
+                    }
+                }
+            }
+        }
+        if extra_terms.is_empty() {
+            Ok((query.to_string(), linked_ids))
+        } else {
+            Ok((format!("{query} {}", extra_terms.join(" ")), linked_ids))
+        }
+    }
+
+    pub fn update_note_row_fields(
+        &self,
+        user_id: &str,
+        note_id: i64,
+        next_step: Option<&str>,
+        work_status: Option<&str>,
+        needs_review: Option<bool>,
+        created_by: Option<&str>,
+        updated_by: Option<&str>,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "db lock poisoned".to_string())?;
+        if let Some(ns) = next_step {
+            conn.execute(
+                "UPDATE notes SET next_step = ?1 WHERE id = ?2 AND user_id = ?3",
+                params![ns, note_id, user_id],
+            )
+            .map_err(|e| format!("update next_step: {e}"))?;
+        }
+        if let Some(ws) = work_status {
+            conn.execute(
+                "UPDATE notes SET work_status = ?1 WHERE id = ?2 AND user_id = ?3",
+                params![ws, note_id, user_id],
+            )
+            .map_err(|e| format!("update work_status: {e}"))?;
+        }
+        if let Some(nr) = needs_review {
+            conn.execute(
+                "UPDATE notes SET needs_review = ?1 WHERE id = ?2 AND user_id = ?3",
+                params![if nr { 1 } else { 0 }, note_id, user_id],
+            )
+            .map_err(|e| format!("update needs_review: {e}"))?;
+        }
+        if let Some(cb) = created_by {
+            conn.execute(
+                "UPDATE notes SET created_by = ?1 WHERE id = ?2 AND user_id = ?3 AND created_by = ''",
+                params![cb, note_id, user_id],
+            )
+            .map_err(|e| format!("update created_by: {e}"))?;
+        }
+        if let Some(ub) = updated_by {
+            conn.execute(
+                "UPDATE notes SET updated_by = ?1 WHERE id = ?2 AND user_id = ?3",
+                params![ub, note_id, user_id],
+            )
+            .map_err(|e| format!("update updated_by: {e}"))?;
+        }
+        Ok(())
+    }
+
+    pub fn get_note_row_fields(&self, user_id: &str, note_id: i64) -> Result<NoteRowFields, String> {
+        let conn = self.conn.lock().map_err(|_| "db lock poisoned".to_string())?;
+        conn.query_row(
+            "SELECT next_step, work_status, needs_review, created_by, updated_by
+             FROM notes WHERE id = ?1 AND user_id = ?2",
+            params![note_id, user_id],
+            |r| {
+                Ok(NoteRowFields {
+                    next_step: r.get(0)?,
+                    work_status: r.get(1)?,
+                    needs_review: r.get::<_, i64>(2)? != 0,
+                    created_by: r.get(3)?,
+                    updated_by: r.get(4)?,
+                })
+            },
+        )
+        .map_err(|e| format!("get_note_row_fields: {e}"))
+    }
+
+    pub fn upsert_manual_links(
+        &self,
+        from_note_id: i64,
+        links: &[(i64, String)],
+    ) -> Result<(), String> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().map_err(|_| "db lock poisoned".to_string())?;
+        for (to_id, kind) in links {
+            if *to_id == from_note_id {
+                continue;
+            }
+            let k = kind.trim().to_ascii_lowercase();
+            let valid_kind = match k.as_str() {
+                "parent" | "child" | "related" => k.as_str(),
+                _ => "related",
+            };
+            conn.execute(
+                "INSERT INTO note_links (from_note_id, to_note_id, kind, score, origin, created_at)
+                 VALUES (?1, ?2, ?3, 1.0, 'manual', ?4)
+                 ON CONFLICT(from_note_id, to_note_id, kind) DO UPDATE SET
+                   score = 1.0,
+                   origin = 'manual',
+                   created_at = excluded.created_at",
+                params![from_note_id, to_id, valid_kind, now],
+            )
+            .map_err(|e| format!("upsert manual link: {e}"))?;
+        }
+        Ok(())
+    }
+
+    pub fn upsert_auto_links(&self, from_note_id: i64, links: &[(i64, f32)]) -> Result<(), String> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().map_err(|_| "db lock poisoned".to_string())?;
+        conn.execute(
+            "DELETE FROM note_links WHERE from_note_id = ?1 AND origin = 'auto'",
+            params![from_note_id],
+        )
+        .map_err(|e| format!("clear auto links: {e}"))?;
+
+        for &(to_id, score) in links.iter().take(5) {
+            if to_id == from_note_id {
+                continue;
+            }
+            conn.execute(
+                "INSERT OR IGNORE INTO note_links (from_note_id, to_note_id, kind, score, origin, created_at)
+                 VALUES (?1, ?2, 'related', ?3, 'auto', ?4)",
+                params![from_note_id, to_id, score, now],
+            )
+            .map_err(|e| format!("insert auto link: {e}"))?;
+        }
+        Ok(())
+    }
+
+    pub fn get_note_links(&self, note_id: i64) -> Result<Vec<NoteLinkInfo>, String> {
+        let conn = self.conn.lock().map_err(|_| "db lock poisoned".to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT nl.to_note_id, n.title, nl.kind, nl.score, nl.origin
+                 FROM note_links nl
+                 JOIN notes n ON n.id = nl.to_note_id
+                 WHERE nl.from_note_id = ?1 AND n.archived = 0
+                 ORDER BY nl.score DESC, nl.to_note_id ASC",
+            )
+            .map_err(|e| format!("prepare get_note_links: {e}"))?;
+        let rows = stmt
+            .query_map(params![note_id], |r| {
+                Ok(NoteLinkInfo {
+                    id: r.get(0)?,
+                    title: r.get(1)?,
+                    kind: r.get(2)?,
+                    score: r.get(3)?,
+                    origin: r.get(4)?,
+                })
+            })
+            .map_err(|e| format!("query get_note_links: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("collect get_note_links: {e}"))
+    }
 }

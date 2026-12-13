@@ -1,6 +1,6 @@
 use crate::config::AppConfig;
 use crate::models::ModelEngine;
-use crate::secrets::{find_secrets_with_lines, validate_no_secrets};
+use crate::secrets::{find_secrets_with_lines, mask_and_validate_note, validate_no_secrets};
 use crate::storage::{NewChunk, Storage};
 use regex::Regex;
 use sha2::{Digest, Sha256};
@@ -538,11 +538,17 @@ pub async fn run_import(
         let tags = meta.map(|m| m.tags.clone()).unwrap_or_default();
         let extra_terms = meta.map(|m| m.extra_terms.clone()).unwrap_or_default();
 
-        if validate_no_secrets(&title, &tags, "").is_err() {
-            report.rejected_notes.push(title.clone());
-            report.secret_skipped_notes.push(title);
-            continue;
-        }
+        let masked = match mask_and_validate_note(&title, &tags, &clean_md, None) {
+            Ok(m) => m,
+            Err(_) => {
+                report.rejected_notes.push(title.clone());
+                report.secret_skipped_notes.push(title);
+                continue;
+            }
+        };
+        let title = masked.title;
+        let tags = masked.tags;
+        let clean_md = masked.markdown;
 
         report.total_tokens_est += clean_md.len() / 4;
         let hash = compute_content_hash(&title, &note_type, &tags, &extra_terms, &clean_md);
