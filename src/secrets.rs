@@ -72,7 +72,7 @@ fn passes_luhn(digits: &str) -> bool {
         sum += val;
         double = !double;
     }
-    sum % 10 == 0
+    sum.is_multiple_of(10)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -150,9 +150,8 @@ static PEM_BLOCK_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----")
         .unwrap()
 });
-static PASS_ASSIGN_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(password|passwd|passphrase)(\s*[:=]\s*)(\S+)").unwrap()
-});
+static PASS_ASSIGN_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(password|passwd|passphrase)(\s*[:=]\s*)(\S+)").unwrap());
 static KEY_ASSIGN_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(api[_-]?key|secret[_-]?key|client[_-]?secret|access[_-]?token|auth[_-]?token|private[_-]?key)(\s*[:=]\s*)(\S{6,})").unwrap()
 });
@@ -165,13 +164,14 @@ static JWT_RE: LazyLock<Regex> = LazyLock::new(|| {
 static BEARER_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)(\bBearer\s+)([A-Za-z0-9._-]{16,})").unwrap());
 static SSN_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b\d{3}-\d{2}-\d{4}\b").unwrap());
-static PAN_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\b[A-Z]{5}\d{4}[A-Z]\b").unwrap());
+static PAN_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b[A-Z]{5}\d{4}[A-Z]\b").unwrap());
 static AADHAAR_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b\d{4}[\s-]\d{4}[\s-]\d{4}\b").unwrap());
 static LABELED_ID_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(ssn|national[_ ]id|passport(?:\s+no|\s+number)?)(\s*[:=#]\s*)([A-Z0-9-]{6,})")
-        .unwrap()
+    Regex::new(
+        r"(?i)\b(ssn|national[_ ]id|passport(?:\s+no|\s+number)?)(\s*[:=#]\s*)([A-Z0-9-]{6,})",
+    )
+    .unwrap()
 });
 
 pub fn mask_secrets(text: &str) -> Result<MaskResult, String> {
@@ -343,7 +343,9 @@ pub fn mask_and_validate_note(
     if let Some(ref s) = m_src
         && let Some(kind) = check_text_for_secrets(s)
     {
-        return Err(format!("Rejected: source still appears to contain a {kind}"));
+        return Err(format!(
+            "Rejected: source still appears to contain a {kind}"
+        ));
     }
 
     Ok(MaskedNote {

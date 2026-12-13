@@ -11,6 +11,7 @@ static VEC_INIT: Once = Once::new();
 
 pub fn register_sqlite_vec() {
     VEC_INIT.call_once(|| unsafe {
+        #[allow(clippy::missing_transmute_annotations)]
         sqlite3_auto_extension(Some(std::mem::transmute(sqlite3_vec_init as *const ())));
     });
 }
@@ -990,6 +991,7 @@ impl Storage {
             .conn
             .lock()
             .map_err(|_| "db lock poisoned".to_string())?;
+        #[allow(clippy::type_complexity)]
         let row: Option<(i64, String, String, String, String, String, String, String, String)> = conn
             .query_row(
                 "SELECT id, title, note_type, tags, markdown, created_at, updated_at, status, source
@@ -1396,7 +1398,10 @@ impl Storage {
             return Ok(());
         }
         let now = Utc::now().to_rfc3339();
-        let conn = self.conn.lock().map_err(|_| "db lock poisoned".to_string())?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "db lock poisoned".to_string())?;
         let existing: Option<(String, String)> = conn
             .query_row(
                 "SELECT aliases, linked_note_ids FROM lookup_words WHERE user_id = ?1 AND term = ?2",
@@ -1424,8 +1429,8 @@ impl Storage {
             merged_ids.push(note_id);
         }
 
-        let aliases_json =
-            serde_json::to_string(&merged_aliases).map_err(|e| format!("serialize aliases: {e}"))?;
+        let aliases_json = serde_json::to_string(&merged_aliases)
+            .map_err(|e| format!("serialize aliases: {e}"))?;
         let ids_json =
             serde_json::to_string(&merged_ids).map_err(|e| format!("serialize ids: {e}"))?;
 
@@ -1448,7 +1453,10 @@ impl Storage {
         query: &str,
     ) -> Result<(String, Vec<i64>), String> {
         let q_low = query.to_ascii_lowercase();
-        let conn = self.conn.lock().map_err(|_| "db lock poisoned".to_string())?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "db lock poisoned".to_string())?;
         let mut stmt = conn
             .prepare("SELECT term, aliases, linked_note_ids FROM lookup_words WHERE user_id = ?1")
             .map_err(|e| format!("prepare lookup_words: {e}"))?;
@@ -1496,6 +1504,7 @@ impl Storage {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn update_note_row_fields(
         &self,
         user_id: &str,
@@ -1506,7 +1515,10 @@ impl Storage {
         created_by: Option<&str>,
         updated_by: Option<&str>,
     ) -> Result<(), String> {
-        let conn = self.conn.lock().map_err(|_| "db lock poisoned".to_string())?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "db lock poisoned".to_string())?;
         if let Some(ns) = next_step {
             conn.execute(
                 "UPDATE notes SET next_step = ?1 WHERE id = ?2 AND user_id = ?3",
@@ -1545,8 +1557,15 @@ impl Storage {
         Ok(())
     }
 
-    pub fn get_note_row_fields(&self, user_id: &str, note_id: i64) -> Result<NoteRowFields, String> {
-        let conn = self.conn.lock().map_err(|_| "db lock poisoned".to_string())?;
+    pub fn get_note_row_fields(
+        &self,
+        user_id: &str,
+        note_id: i64,
+    ) -> Result<NoteRowFields, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "db lock poisoned".to_string())?;
         conn.query_row(
             "SELECT next_step, work_status, needs_review, created_by, updated_by
              FROM notes WHERE id = ?1 AND user_id = ?2",
@@ -1570,7 +1589,10 @@ impl Storage {
         links: &[(i64, String)],
     ) -> Result<(), String> {
         let now = Utc::now().to_rfc3339();
-        let conn = self.conn.lock().map_err(|_| "db lock poisoned".to_string())?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "db lock poisoned".to_string())?;
         for (to_id, kind) in links {
             if *to_id == from_note_id {
                 continue;
@@ -1596,7 +1618,10 @@ impl Storage {
 
     pub fn upsert_auto_links(&self, from_note_id: i64, links: &[(i64, f32)]) -> Result<(), String> {
         let now = Utc::now().to_rfc3339();
-        let conn = self.conn.lock().map_err(|_| "db lock poisoned".to_string())?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "db lock poisoned".to_string())?;
         conn.execute(
             "DELETE FROM note_links WHERE from_note_id = ?1 AND origin = 'auto'",
             params![from_note_id],
@@ -1618,7 +1643,10 @@ impl Storage {
     }
 
     pub fn get_note_links(&self, note_id: i64) -> Result<Vec<NoteLinkInfo>, String> {
-        let conn = self.conn.lock().map_err(|_| "db lock poisoned".to_string())?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "db lock poisoned".to_string())?;
         let mut stmt = conn
             .prepare(
                 "SELECT nl.to_note_id, n.title, nl.kind, nl.score, nl.origin

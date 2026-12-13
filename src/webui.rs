@@ -107,7 +107,10 @@ pub fn ui_router(state: Arc<WebUiState>) -> Router {
         .route("/ui/api/me", get(api_me))
         .route("/ui/api/notes", get(api_list_notes))
         .route("/ui/api/search", get(api_search_notes))
-        .route("/ui/api/notes/{id}", get(api_get_note).post(api_update_note))
+        .route(
+            "/ui/api/notes/{id}",
+            get(api_get_note).post(api_update_note),
+        )
         .route("/ui/api/notes/{id}/archive", post(api_archive_note))
         .route("/ui/api/notes/{id}/export", get(api_export_note))
         .route("/ui/api/import/preview", post(api_import_preview))
@@ -197,7 +200,8 @@ async fn ui_login_post(
     let ip = client_ip_from(&headers, state.config.trust_proxy);
     let fail_key = format!("ui_login_fail:{ip}");
 
-    let stored_hash = match crate::auth::load_passphrase_hash(&state.config.passphrase_hash_path()) {
+    let stored_hash = match crate::auth::load_passphrase_hash(&state.config.passphrase_hash_path())
+    {
         Ok(h) => h,
         Err(_) => {
             return (
@@ -260,7 +264,8 @@ async fn ui_logout_post(State(state): State<Arc<WebUiState>>, headers: HeaderMap
     if let Ok(mut map) = state.sessions.lock() {
         map.remove(&sid);
     }
-    let clear_cookie = format!("{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/ui; Max-Age=0");
+    let clear_cookie =
+        format!("{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/ui; Max-Age=0");
     (
         StatusCode::OK,
         [(header::SET_COOKIE, clear_cookie)],
@@ -347,15 +352,14 @@ async fn api_search_notes(
     }
     let limit = q.limit.unwrap_or(20).min(50);
     let q_emb = state.models.embed_query(&query_str).await.ok();
-    let candidates = match state.storage.search_candidates_mode(
-        &query_str,
-        q_emb.as_deref(),
-        limit,
-        true,
-    ) {
-        Ok(c) => c,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
-    };
+    let candidates =
+        match state
+            .storage
+            .search_candidates_mode(&query_str, q_emb.as_deref(), limit, true)
+        {
+            Ok(c) => c,
+            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+        };
     let notes: Vec<_> = candidates
         .into_iter()
         .map(|c| {
@@ -417,7 +421,9 @@ async fn api_update_note(
     if !verify_csrf(&session, &headers) {
         return (StatusCode::FORBIDDEN, "Invalid CSRF token").into_response();
     }
-    let masked_title = mask_secrets(&req.title).map(|r| r.text).unwrap_or(req.title);
+    let masked_title = mask_secrets(&req.title)
+        .map(|r| r.text)
+        .unwrap_or(req.title);
     let masked_body = mask_secrets(&req.body).map(|r| r.text).unwrap_or(req.body);
     let emb = state
         .models
@@ -462,10 +468,15 @@ async fn api_archive_note(
     if !verify_csrf(&session, &headers) {
         return (StatusCode::FORBIDDEN, "Invalid CSRF token").into_response();
     }
-    match state
-        .storage
-        .update_note_row_fields("default", id, None, Some("archived"), None, None, None)
-    {
+    match state.storage.update_note_row_fields(
+        "default",
+        id,
+        None,
+        Some("archived"),
+        None,
+        None,
+        None,
+    ) {
         Ok(_) => Json(serde_json::json!({ "ok": true, "status": "archived" })).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     }
@@ -552,21 +563,20 @@ async fn api_import_preview(
                     continue;
                 }
             };
-            let ext = fname
-                .rsplit('.')
-                .next()
-                .unwrap_or("")
-                .to_ascii_lowercase();
+            let ext = fname.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
             let temp_file = temp_dir.join(&fname);
             let _ = std::fs::write(&temp_file, &bytes);
             let text_res = match ext.as_str() {
                 "md" | "txt" => String::from_utf8(bytes.to_vec())
                     .map_err(|e| format!("UTF-8 decode error: {e}")),
                 "docx" => extract_docx_text(&bytes),
-                "pdf" => run_cli_extractor("pdftotext", &[temp_file.to_string_lossy().as_ref(), "-"]),
-                "png" | "jpg" | "jpeg" | "webp" | "tif" | "tiff" | "bmp" => {
-                    run_cli_extractor("tesseract", &[temp_file.to_string_lossy().as_ref(), "stdout"])
+                "pdf" => {
+                    run_cli_extractor("pdftotext", &[temp_file.to_string_lossy().as_ref(), "-"])
                 }
+                "png" | "jpg" | "jpeg" | "webp" | "tif" | "tiff" | "bmp" => run_cli_extractor(
+                    "tesseract",
+                    &[temp_file.to_string_lossy().as_ref(), "stdout"],
+                ),
                 _ => Err(format!("Unsupported file type: .{ext}")),
             };
             let _ = std::fs::remove_file(&temp_file);
@@ -596,11 +606,12 @@ async fn api_import_preview(
     let mut idx = 0usize;
     for (default_title, raw_text) in extracted_chunks {
         for (title, body) in split_topics(&default_title, &raw_text) {
-            let masked_title = mask_secrets(&title).unwrap_or_else(|_| crate::secrets::MaskResult {
-                text: title.clone(),
-                masked_count: 0,
-                masked_types: vec![],
-            });
+            let masked_title =
+                mask_secrets(&title).unwrap_or_else(|_| crate::secrets::MaskResult {
+                    text: title.clone(),
+                    masked_count: 0,
+                    masked_types: vec![],
+                });
             let masked_body = mask_secrets(&body).unwrap_or_else(|_| crate::secrets::MaskResult {
                 text: body.clone(),
                 masked_count: 0,
@@ -666,7 +677,11 @@ async fn api_import_confirm(
         .ok()
         .and_then(|mut m| m.remove(&req.staging_id));
     let Some(staged) = staged else {
-        return (StatusCode::NOT_FOUND, "Staging session not found or expired").into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            "Staging session not found or expired",
+        )
+            .into_response();
     };
     if let Some(dir) = staged.temp_dir {
         let _ = std::fs::remove_dir_all(dir);
@@ -682,8 +697,12 @@ async fn api_import_confirm(
         if item.status == "duplicate" {
             continue;
         }
-        let title = mask_secrets(&item.title).map(|r| r.text).unwrap_or(item.title);
-        let body = mask_secrets(&item.body).map(|r| r.text).unwrap_or(item.body);
+        let title = mask_secrets(&item.title)
+            .map(|r| r.text)
+            .unwrap_or(item.title);
+        let body = mask_secrets(&item.body)
+            .map(|r| r.text)
+            .unwrap_or(item.body);
         let emb = state
             .models
             .embed_query(&format!("{title}\n{body}"))
@@ -697,7 +716,10 @@ async fn api_import_confirm(
             token_count: body.split_whitespace().count(),
             embedding: emb,
         }];
-        if let Ok(sr) = state.storage.save_note(&title, "note", &item.tags, &body, &chunks) {
+        if let Ok(sr) = state
+            .storage
+            .save_note(&title, "note", &item.tags, &body, &chunks)
+        {
             saved_ids.push(sr.id);
         }
     }
@@ -783,7 +805,10 @@ fn split_topics(default_title: &str, raw: &str) -> Vec<(String, String)> {
 
     for line in raw.lines() {
         let trimmed = line.trim();
-        if let Some(h) = trimmed.strip_prefix("# ").or_else(|| trimmed.strip_prefix("## ")) {
+        if let Some(h) = trimmed
+            .strip_prefix("# ")
+            .or_else(|| trimmed.strip_prefix("## "))
+        {
             if saw_heading && !cur_body.trim().is_empty() {
                 sections.push((cur_title.clone(), cur_body.trim().to_string()));
                 cur_body.clear();

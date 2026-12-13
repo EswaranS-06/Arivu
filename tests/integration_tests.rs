@@ -1,3 +1,5 @@
+#![allow(clippy::needless_update)]
+
 use axum::{
     body::Body,
     http::{Method, Request, StatusCode, header},
@@ -255,7 +257,8 @@ async fn save_search_odd_symbols_update_stale_and_forget() {
         markdown: "# Updated\nCompletely rewritten content about gardening tomatoes.".to_string(),
         note_type: "tech".to_string(),
         tags: vec!["gardening".to_string()],
-    ..Default::default() }))
+        ..Default::default()
+    }))
     .await
     .expect("update note");
     assert_eq!(storage.history_count(note_id).unwrap(), 1);
@@ -282,7 +285,7 @@ async fn save_search_odd_symbols_update_stale_and_forget() {
             id: note_id,
             section: Some("Updated".to_string()),
             include_source: None,
-        ..Default::default()
+            ..Default::default()
         }))
         .await
         .expect("get section");
@@ -304,7 +307,7 @@ async fn save_search_odd_symbols_update_stale_and_forget() {
             id: note_id,
             section: None,
             include_source: None,
-        ..Default::default()
+            ..Default::default()
         }))
         .await
         .is_err()
@@ -336,7 +339,8 @@ async fn save_search_odd_symbols_update_stale_and_forget() {
             markdown: "# Fresh\nNew active note with same title.".to_string(),
             note_type: "tech".to_string(),
             tags: vec![],
-        ..Default::default() }))
+            ..Default::default()
+        }))
         .await;
     assert!(resave.is_ok());
 
@@ -387,7 +391,7 @@ async fn output_caps_truncation_and_user_isolation() {
             id: id_a,
             section: Some("BigSection".to_string()),
             include_source: None,
-        ..Default::default()
+            ..Default::default()
         }))
         .await
         .expect("get big section");
@@ -409,7 +413,8 @@ async fn output_caps_truncation_and_user_isolation() {
             markdown: "# SecretB\nPrivate banana orchard schedule for user B.".to_string(),
             note_type: "log".to_string(),
             tags: vec!["beta".to_string()],
-        ..Default::default() }))
+            ..Default::default()
+        }))
         .await
         .expect("save user B");
     let id_b = serde_json::from_str::<serde_json::Value>(&extract_text(save_b)).unwrap()["id"]
@@ -434,7 +439,7 @@ async fn output_caps_truncation_and_user_isolation() {
                 id: id_b,
                 section: None,
                 include_source: None,
-            ..Default::default()
+                ..Default::default()
             }))
             .await
             .is_err()
@@ -560,7 +565,8 @@ async fn phase_c_supersede_validity_draft_dup_conflict_and_injection() {
             markdown: "# Info\nZebra telemetry pipeline uses port 9443.".to_string(),
             note_type: "tech".to_string(),
             tags: vec!["zebra".to_string()],
-        ..Default::default() }))
+            ..Default::default()
+        }))
         .await
         .expect("save draft");
     let j_draft: serde_json::Value = serde_json::from_str(&extract_text(r_draft)).unwrap();
@@ -611,7 +617,8 @@ async fn phase_c_supersede_validity_draft_dup_conflict_and_injection() {
             markdown: "# Info\nZebra telemetry pipeline uses port 9443.".to_string(),
             note_type: "tech".to_string(),
             tags: vec![],
-        ..Default::default() }))
+            ..Default::default()
+        }))
         .await
         .unwrap(),
     );
@@ -651,7 +658,8 @@ async fn phase_c_supersede_validity_draft_dup_conflict_and_injection() {
             markdown: "# Info\nOfficial Zebra telemetry port is 7443.".to_string(),
             note_type: "tech".to_string(),
             tags: vec![],
-        ..Default::default() }))
+            ..Default::default()
+        }))
         .await
         .unwrap(),
     );
@@ -664,7 +672,7 @@ async fn phase_c_supersede_validity_draft_dup_conflict_and_injection() {
             id: draft_id,
             section: None,
             include_source: None,
-        ..Default::default()
+            ..Default::default()
         }))
         .await
         .unwrap(),
@@ -717,7 +725,7 @@ async fn phase_c_supersede_validity_draft_dup_conflict_and_injection() {
             id: inj_id,
             section: None,
             include_source: None,
-        ..Default::default()
+            ..Default::default()
         }))
         .await
         .unwrap(),
@@ -764,7 +772,8 @@ async fn d3b_model_switch_safety_and_reindex() {
                 markdown: "# Sec\nWazuh decoder rule 100201.".to_string(),
                 note_type: "tech".to_string(),
                 tags: vec![],
-            ..Default::default() }))
+                ..Default::default()
+            }))
             .await
             .unwrap();
         svc_b
@@ -776,7 +785,8 @@ async fn d3b_model_switch_safety_and_reindex() {
                 markdown: "# Sec\nPrivate beta orchard note.".to_string(),
                 note_type: "note".to_string(),
                 tags: vec![],
-            ..Default::default() }))
+                ..Default::default()
+            }))
             .await
             .unwrap();
     }
@@ -1217,7 +1227,8 @@ async fn f3_soft_gate_behavior_and_empty_store() {
             markdown: "# Borrowing\nEach value in Rust has a single owner at a time.".to_string(),
             note_type: "note".to_string(),
             tags: vec![],
-        ..Default::default() }))
+            ..Default::default()
+        }))
         .await
         .unwrap();
 
@@ -1280,15 +1291,36 @@ async fn importer_bad_filename_duplicates_and_reimport_no_changes() {
 
     // 2. Non-UTF-8 file name with no `# ` heading -> "Untitled"
     let bad_name_2 = std::ffi::OsStr::from_bytes(b"bad_\xfe_no_heading.md");
-    std::fs::write(exp_dir.join(bad_name_2), "Just plain body text without heading.\n").unwrap();
+    std::fs::write(
+        exp_dir.join(bad_name_2),
+        "Just plain body text without heading.\n",
+    )
+    .unwrap();
 
     // 3. Three files with the same title -> "Shared", "Shared (2)", "Shared (3)"
-    std::fs::write(exp_dir.join("Shared 11111111111111111111111111111111.md"), "# Shared\nFirst copy.\n").unwrap();
-    std::fs::write(exp_dir.join("sub1/Shared 22222222222222222222222222222222.md"), "# Shared\nSecond copy.\n").unwrap();
-    std::fs::write(exp_dir.join("sub2/Shared 33333333333333333333333333333333.md"), "# Shared\nThird copy.\n").unwrap();
+    std::fs::write(
+        exp_dir.join("Shared 11111111111111111111111111111111.md"),
+        "# Shared\nFirst copy.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        exp_dir.join("sub1/Shared 22222222222222222222222222222222.md"),
+        "# Shared\nSecond copy.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        exp_dir.join("sub2/Shared 33333333333333333333333333333333.md"),
+        "# Shared\nThird copy.\n",
+    )
+    .unwrap();
 
     let cfg = test_config(dir.clone());
-    let expected_heading: String = long_heading.chars().take(60).collect::<String>().trim_end().to_string();
+    let expected_heading: String = long_heading
+        .chars()
+        .take(60)
+        .collect::<String>()
+        .trim_end()
+        .to_string();
 
     // Audit check
     let audit = second_brain::importer::run_audit(&exp_dir, &cfg.import_exclude_headings).unwrap();

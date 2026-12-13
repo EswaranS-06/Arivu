@@ -178,7 +178,12 @@ impl MemoryService {
         let tags = masked.tags;
         let mut markdown = masked.markdown;
         let source = masked.source.as_deref().unwrap_or(source);
-        let edit_mode = p.mode.as_deref().unwrap_or("replace").trim().to_ascii_lowercase();
+        let edit_mode = p
+            .mode
+            .as_deref()
+            .unwrap_or("replace")
+            .trim()
+            .to_ascii_lowercase();
         if edit_mode == "append" || edit_mode == "section" {
             let existing = if let Some(id) = p.id {
                 self.storage
@@ -216,7 +221,10 @@ impl MemoryService {
             }
         } else if edit_mode != "replace" {
             return Err(McpError::invalid_params(
-                format!("Invalid mode '{}'; expected replace, append, or section", edit_mode),
+                format!(
+                    "Invalid mode '{}'; expected replace, append, or section",
+                    edit_mode
+                ),
                 None,
             ));
         }
@@ -371,11 +379,8 @@ impl MemoryService {
         }
 
         if !p.links.is_empty() {
-            let manual: Vec<(i64, String)> = p
-                .links
-                .iter()
-                .map(|l| (l.to_id, l.kind.clone()))
-                .collect();
+            let manual: Vec<(i64, String)> =
+                p.links.iter().map(|l| (l.to_id, l.kind.clone())).collect();
             self.storage
                 .upsert_manual_links(res.id, &manual)
                 .map_err(|e| McpError::invalid_params(e, None))?;
@@ -387,10 +392,16 @@ impl MemoryService {
             let mdls = self.models.clone();
             let uid = self.config.user_id.clone();
             let note_id = res.id;
-            let q_text = format!("{title}\n{}", markdown.chars().take(400).collect::<String>());
+            let q_text = format!(
+                "{title}\n{}",
+                markdown.chars().take(400).collect::<String>()
+            );
             tokio::spawn(async move {
-                if let Ok(cands) = st.search_candidates_for_user(&uid, &q_text, Some(&first_vec), None, 12, false) {
-                    let mut other_cands: Vec<_> = cands.into_iter().filter(|c| c.note_id != note_id).collect();
+                if let Ok(cands) =
+                    st.search_candidates_for_user(&uid, &q_text, Some(&first_vec), None, 12, false)
+                {
+                    let mut other_cands: Vec<_> =
+                        cands.into_iter().filter(|c| c.note_id != note_id).collect();
                     other_cands.truncate(8);
                     if !other_cands.is_empty() {
                         let docs: Vec<String> = other_cands
@@ -459,7 +470,13 @@ impl MemoryService {
         let qdrant_hits = if let (Some(qdrant), Some(qvec)) = (&self.qdrant, &query_vec) {
             Some(
                 qdrant
-                    .search(&self.config.user_id, qvec, search_query, 20, use_qdrant_hybrid)
+                    .search(
+                        &self.config.user_id,
+                        qvec,
+                        search_query,
+                        20,
+                        use_qdrant_hybrid,
+                    )
                     .await
                     .map_err(|e| McpError::internal_error(e, None))?,
             )
@@ -736,7 +753,10 @@ impl MemoryService {
             if let Ok(rf) = self.storage.get_note_row_fields(&self.config.user_id, p.id) {
                 obj.insert("next_step".to_string(), serde_json::json!(rf.next_step));
                 obj.insert("work_status".to_string(), serde_json::json!(rf.work_status));
-                obj.insert("needs_review".to_string(), serde_json::json!(rf.needs_review));
+                obj.insert(
+                    "needs_review".to_string(),
+                    serde_json::json!(rf.needs_review),
+                );
                 obj.insert("created_by".to_string(), serde_json::json!(rf.created_by));
                 obj.insert("updated_by".to_string(), serde_json::json!(rf.updated_by));
             }
@@ -920,7 +940,7 @@ pub fn score_without_rerank(
             }
         }
         "vector" | "qdrant_hybrid" => {
-            for (_, (idx, neg_or_dist)) in vec_order.iter().enumerate() {
+            for (idx, neg_or_dist) in vec_order.iter() {
                 if let Some(qs) = candidates[*idx].qdrant_score {
                     scores[*idx] = qs;
                 } else {
@@ -968,7 +988,11 @@ pub fn list_headings(markdown: &str) -> Vec<String> {
         .collect()
 }
 
-pub fn replace_section(existing_md: &str, section_name: &str, new_body: &str) -> Result<String, String> {
+pub fn replace_section(
+    existing_md: &str,
+    section_name: &str,
+    new_body: &str,
+) -> Result<String, String> {
     let lines: Vec<&str> = existing_md.lines().collect();
     let target = section_name.trim().to_ascii_lowercase();
     let mut headings: Vec<(usize, usize, String)> = Vec::new(); // (line_idx, level, text)

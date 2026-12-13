@@ -103,8 +103,8 @@ pub fn hash_passphrase_argon2(passphrase: &str) -> Result<String, String> {
     }
     let mut salt_bytes = [0u8; 16];
     rand::rng().fill_bytes(&mut salt_bytes);
-    let salt = SaltString::encode_b64(&salt_bytes)
-        .map_err(|e| format!("Argon2id salt error: {e}"))?;
+    let salt =
+        SaltString::encode_b64(&salt_bytes).map_err(|e| format!("Argon2id salt error: {e}"))?;
     let argon2 = Argon2::default();
     let hash = argon2
         .hash_password(passphrase.as_bytes(), &salt)
