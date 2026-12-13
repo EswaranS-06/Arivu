@@ -1,5 +1,5 @@
 use second_brain::{
-    auth::{load_stored_hash, write_new_token_interactive},
+    auth::{load_stored_hash, write_new_token_interactive, write_passphrase_interactive},
     config::AppConfig,
     http::build_router_with_qdrant,
     models::ModelEngine,
@@ -29,6 +29,14 @@ async fn main() {
         }
         Some("rotate-token") => {
             if let Err(e) = write_new_token_interactive(&config.token_hash_path(), true) {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        Some("init-passphrase") => {
+            let arg = args.get(2).map(String::as_str);
+            if let Err(e) = write_passphrase_interactive(&config.passphrase_hash_path(), arg) {
                 eprintln!("{e}");
                 std::process::exit(1);
             }

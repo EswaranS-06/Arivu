@@ -7,3 +7,4 @@ pub mod secrets;
 pub mod storage;
 pub mod tools;
 pub mod vector_store;
+pub mod webui;

@@ -158,9 +158,17 @@ pub fn build_router_with_qdrant(
         )),
     });
 
+    let ui_state = Arc::new(crate::webui::WebUiState::new(
+        Arc::clone(&storage),
+        Arc::clone(&models),
+        Arc::clone(&config),
+        qdrant.clone(),
+    ));
+
     Router::new()
         .route_service("/mcp", mcp_service.clone())
         .route_service("/mcp/", mcp_service)
+        .merge(crate::webui::ui_router(ui_state))
         .layer(DefaultBodyLimit::max(config.max_body_bytes))
         .layer(middleware::from_fn_with_state(
             sec_state,
@@ -224,6 +232,12 @@ async fn security_middleware(
     if let Err(retry_after) = state.limiter.allow_with_retry(&ip_key) {
         eprintln!("{method} {path} -> 429");
         return too_many_requests(retry_after);
+    }
+
+    if path == "/ui" || path.starts_with("/ui/") {
+        let resp = next.run(req).await;
+        eprintln!("{method} {path} -> {}", resp.status().as_u16());
+        return resp;
     }
 
     let auth_header = req

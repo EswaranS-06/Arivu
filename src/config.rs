@@ -206,6 +206,10 @@ impl AppConfig {
         self.data_dir.join("token.sha256")
     }
 
+    pub fn passphrase_hash_path(&self) -> PathBuf {
+        self.data_dir.join("passphrase.argon2")
+    }
+
     pub fn model_cache_dir(&self) -> PathBuf {
         self.data_dir.join("models")
     }
