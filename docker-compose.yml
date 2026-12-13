@@ -1,0 +1,48 @@
+services:
+  arivu:
+    build: .
+    container_name: arivu
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      BIND_ADDR: 0.0.0.0:8000
+      DATA_DIR: /app/data
+      MODEL_CACHE_DIR: /app/data/models
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - arivu_data:/app/data
+      - arivu_models:/app/data/models
+    healthcheck:
+      test: ["CMD", "curl", "-s", "-o", "/dev/null", "http://127.0.0.1:8000/mcp"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: arivu-caddy
+    restart: unless-stopped
+    profiles:
+      - https
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      ARIVU_DOMAIN: ${ARIVU_DOMAIN:-localhost}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      arivu:
+        condition: service_healthy
+
+volumes:
+  arivu_data:
+  arivu_models:
+  caddy_data:
+  caddy_config:
