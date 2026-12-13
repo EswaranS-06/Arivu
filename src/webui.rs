@@ -776,13 +776,13 @@ fn extract_scanned_pdf(pdf_path: &std::path::Path, temp_dir: &std::path::Path) -
     pages.sort();
     let mut combined = String::new();
     for page in pages {
-        if let Ok(text) = run_cli_extractor("tesseract", &[page.to_string_lossy().as_ref(), "stdout"]) {
-            if !text.trim().is_empty() {
-                if !combined.is_empty() {
-                    combined.push_str("\n\n");
-                }
-                combined.push_str(text.trim());
+        if let Ok(text) = run_cli_extractor("tesseract", &[page.to_string_lossy().as_ref(), "stdout"])
+            && !text.trim().is_empty()
+        {
+            if !combined.is_empty() {
+                combined.push_str("\n\n");
             }
+            combined.push_str(text.trim());
         }
         let _ = std::fs::remove_file(&page);
     }
