@@ -42,12 +42,7 @@ if [[ "${1:-}" == "--check" ]]; then
   "${WORK_DIR}/target/release/second-brain" serve > "${CHK_DIR}/server.log" 2>&1 &
   CHK_PID=$!
 
-  cleanup_chk() {
-    kill "${CHK_PID}" 2>/dev/null || true
-    wait "${CHK_PID}" 2>/dev/null || true
-    rm -rf "${CHK_DIR}"
-  }
-  trap cleanup_chk EXIT
+  trap 'kill "${CHK_PID}" 2>/dev/null || true; wait "${CHK_PID}" 2>/dev/null || true; rm -rf "${CHK_DIR}"' EXIT
 
   READY=0
   for _ in $(seq 1 40); do
@@ -122,9 +117,9 @@ fi
 echo "DB backed up to ${BACKUP_DIR}; old binary saved as second-brain.old"
 
 echo "=== 3. Stop live server on port 8000 ==="
-LIVE_PIDS="$(pgrep -f "${LIVE_DIR}/target/release/second-brain" || true)"
-if [[ -n "${LIVE_PIDS}" ]]; then
-  kill ${LIVE_PIDS}
+mapfile -t LIVE_PIDS < <(pgrep -f "${LIVE_DIR}/target/release/second-brain" || true)
+if (( ${#LIVE_PIDS[@]} > 0 )); then
+  kill "${LIVE_PIDS[@]}"
   sleep 2
 fi
 

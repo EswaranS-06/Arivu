@@ -1,5 +1,5 @@
 # Stage 1: Build
-FROM rust:1.92-bookworm AS builder
+FROM rust:1.92-trixie AS builder
 
 WORKDIR /build
 
@@ -9,7 +9,7 @@ COPY src ./src
 RUN cargo build --release --locked
 
 # Stage 2: Runtime
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \

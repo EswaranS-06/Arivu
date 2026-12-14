@@ -759,7 +759,10 @@ async fn api_import_cancel(
     Json(serde_json::json!({ "ok": true })).into_response()
 }
 
-fn extract_scanned_pdf(pdf_path: &std::path::Path, temp_dir: &std::path::Path) -> Result<String, String> {
+fn extract_scanned_pdf(
+    pdf_path: &std::path::Path,
+    temp_dir: &std::path::Path,
+) -> Result<String, String> {
     let prefix = temp_dir.join("pdf_page");
     let prefix_str = prefix.to_string_lossy().to_string();
     let pdf_str = pdf_path.to_string_lossy().to_string();
@@ -776,7 +779,8 @@ fn extract_scanned_pdf(pdf_path: &std::path::Path, temp_dir: &std::path::Path) -
     pages.sort();
     let mut combined = String::new();
     for page in pages {
-        if let Ok(text) = run_cli_extractor("tesseract", &[page.to_string_lossy().as_ref(), "stdout"])
+        if let Ok(text) =
+            run_cli_extractor("tesseract", &[page.to_string_lossy().as_ref(), "stdout"])
             && !text.trim().is_empty()
         {
             if !combined.is_empty() {
