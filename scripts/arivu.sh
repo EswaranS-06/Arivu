@@ -145,6 +145,14 @@ cmd_install() {
   fi
 
   ensure_user
+  if ! command -v tesseract >/dev/null 2>&1 || ! command -v pdftotext >/dev/null 2>&1; then
+    if command -v apt-get >/dev/null 2>&1; then
+      log "Installing OCR/PDF dependencies (tesseract-ocr, poppler-utils)"
+      apt-get update -qq && apt-get install -y -qq tesseract-ocr poppler-utils || log "Warning: failed to install tesseract-ocr / poppler-utils"
+    else
+      log "Warning: tesseract-ocr and poppler-utils not found; PDF/image OCR may not work"
+    fi
+  fi
 
   mkdir -p "$DATA_DIR" "$DATA_DIR/models"
   chown -R "$ARIVU_USER:$ARIVU_GROUP" "$DATA_DIR"

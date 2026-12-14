@@ -136,7 +136,26 @@ main() {
   fi
 
   log "Installed ${BIN_NAME} to ${dest}"
+  install_ocr_deps
   log "Next: run 'sudo scripts/arivu.sh install' to set up the systemd service."
+}
+
+install_ocr_deps() {
+  if command -v tesseract >/dev/null 2>&1 && command -v pdftotext >/dev/null 2>&1; then
+    return 0
+  fi
+  if command -v apt-get >/dev/null 2>&1; then
+    log "Installing OCR/PDF dependencies (tesseract-ocr, poppler-utils)..."
+    if [ "$(id -u)" -eq 0 ]; then
+      apt-get update -qq && apt-get install -y -qq tesseract-ocr poppler-utils || log "Warning: failed to install tesseract-ocr / poppler-utils"
+    elif command -v sudo >/dev/null 2>&1; then
+      sudo apt-get update -qq && sudo apt-get install -y -qq tesseract-ocr poppler-utils || log "Warning: failed to install tesseract-ocr / poppler-utils"
+    else
+      log "Warning: please install tesseract-ocr and poppler-utils for PDF/image OCR support."
+    fi
+  else
+    log "Warning: please install tesseract-ocr and poppler-utils for PDF/image OCR support."
+  fi
 }
 
 main "$@"

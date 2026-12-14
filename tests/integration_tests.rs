@@ -76,6 +76,7 @@ fn test_config_for_user(data_dir: PathBuf, user_id: &str) -> Arc<AppConfig> {
         rate_limit_per_min: 60,
         rate_burst: 30,
         trust_proxy: false,
+        web_no_auth: false,
     })
 }
 

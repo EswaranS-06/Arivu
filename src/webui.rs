@@ -39,9 +39,11 @@ struct SessionData {
 pub struct StagedItem {
     pub index: usize,
     pub title: String,
+    pub suggestions: Vec<String>,
     pub body: String,
     pub tags: Vec<String>,
     pub status: String, // "new" | "update" | "duplicate" | "conflict"
+    pub action: String, // "new" | "update" | "skip"
     pub existing_note_id: Option<i64>,
     pub existing_title: Option<String>,
     pub masked_secrets_count: usize,
@@ -179,6 +181,15 @@ fn extract_cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 }
 
 fn get_session(state: &WebUiState, headers: &HeaderMap) -> Option<(String, SessionData)> {
+    if state.config.web_no_auth {
+        return Some((
+            "no-auth".to_string(),
+            SessionData {
+                csrf_token: "no-auth".to_string(),
+                expires_at: Instant::now() + Duration::from_secs(3600),
+            },
+        ));
+    }
     let sid = extract_cookie(headers, SESSION_COOKIE_NAME)?;
     let now = Instant::now();
     let mut map = state.sessions.lock().ok()?;
@@ -187,6 +198,9 @@ fn get_session(state: &WebUiState, headers: &HeaderMap) -> Option<(String, Sessi
 }
 
 fn verify_csrf(session: &SessionData, headers: &HeaderMap) -> bool {
+    if session.csrf_token == "no-auth" {
+        return true;
+    }
     let provided = headers
         .get("x-csrf-token")
         .and_then(|v| v.to_str().ok())
@@ -236,13 +250,18 @@ fn is_setup_open(state: &WebUiState) -> bool {
 }
 
 async fn ui_index(State(state): State<Arc<WebUiState>>, headers: HeaderMap) -> Response {
-    if is_setup_open(&state) {
+    if !state.config.web_no_auth && is_setup_open(&state) {
         return Redirect::to("/ui/setup").into_response();
     }
     if get_session(&state, &headers).is_none() {
         return Redirect::to("/ui/login").into_response();
     }
-    Html(APP_HTML).into_response()
+    let banner = if state.config.web_no_auth {
+        r#"<div id="loginOffBanner" style="background:#7f1d1d;color:#fecaca;padding:8px 16px;text-align:center;font-weight:700;font-size:13px;border-bottom:1px solid #991b1b;">LOGIN OFF — Local no-auth mode (WEB_NO_AUTH=1)</div>"#
+    } else {
+        ""
+    };
+    Html(APP_HTML.replace("__LOGIN_OFF_BANNER__", banner)).into_response()
 }
 
 async fn ui_setup_page(State(state): State<Arc<WebUiState>>) -> Response {
@@ -416,8 +435,8 @@ async fn ui_setup_post(
 }
 
 async fn ui_login_page(State(state): State<Arc<WebUiState>>, headers: HeaderMap) -> Response {
-    if is_setup_open(&state) {
-        return Redirect::to("/ui/setup").into_response();
+    if state.config.web_no_auth || is_setup_open(&state) {
+        return Redirect::to("/ui").into_response();
     }
     if get_session(&state, &headers).is_some() {
         return Redirect::to("/ui").into_response();
@@ -889,7 +908,7 @@ async fn api_import_preview(
             if let Ok(text) = field.text().await
                 && !text.trim().is_empty()
             {
-                extracted_chunks.push(("Pasted Note".to_string(), text));
+                extracted_chunks.push((String::new(), text));
             }
         } else if let Some(fname) = filename {
             let bytes = match field.bytes().await {
@@ -945,13 +964,28 @@ async fn api_import_preview(
             .into_response();
     }
 
+    let mut existing_titles: std::collections::HashSet<String> = state
+        .storage
+        .recent_notes(500)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|n| n.title.to_ascii_lowercase())
+        .collect();
+
     let mut items = Vec::new();
     let mut idx = 0usize;
-    for (default_title, raw_text) in extracted_chunks {
-        for (title, body) in split_topics(&default_title, &raw_text) {
+    for (source_name, raw_text) in extracted_chunks {
+        let src_opt = if source_name.trim().is_empty() {
+            None
+        } else {
+            Some(source_name.as_str())
+        };
+        for (raw_title, body) in split_topics(&source_name, &raw_text) {
+            let (auto_title, suggestions) =
+                suggest_titles(src_opt, &raw_title, &body, &mut existing_titles);
             let masked_title =
-                mask_secrets(&title).unwrap_or_else(|_| crate::secrets::MaskResult {
-                    text: title.clone(),
+                mask_secrets(&auto_title).unwrap_or_else(|_| crate::secrets::MaskResult {
+                    text: auto_title.clone(),
                     masked_count: 0,
                     masked_types: vec![],
                 });
@@ -963,12 +997,20 @@ async fn api_import_preview(
             let masked_count = masked_title.masked_count + masked_body.masked_count;
             let (status, existing_id, existing_title) =
                 classify_against_storage(&state.storage, &masked_title.text, &masked_body.text);
+            let default_action = match status.as_str() {
+                "duplicate" => "skip",
+                "conflict" => "update",
+                _ => "new",
+            }
+            .to_string();
             items.push(StagedItem {
                 index: idx,
                 title: masked_title.text,
+                suggestions,
                 body: masked_body.text,
                 tags: vec!["imported".to_string()],
                 status,
+                action: default_action,
                 existing_note_id: existing_id,
                 existing_title,
                 masked_secrets_count: masked_count,
@@ -997,9 +1039,17 @@ async fn api_import_preview(
 }
 
 #[derive(Deserialize)]
+struct ConfirmItemOverride {
+    index: usize,
+    title: Option<String>,
+    action: Option<String>, // "new" | "update" | "skip"
+}
+
+#[derive(Deserialize)]
 struct ConfirmImportReq {
     staging_id: String,
     selected_indices: Option<Vec<usize>>,
+    items: Option<Vec<ConfirmItemOverride>>,
 }
 
 async fn api_import_confirm(
@@ -1030,19 +1080,33 @@ async fn api_import_confirm(
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    let mut overrides: HashMap<usize, (Option<String>, Option<String>)> = HashMap::new();
+    if let Some(ov_list) = req.items {
+        for ov in ov_list {
+            overrides.insert(ov.index, (ov.title, ov.action));
+        }
+    }
+
     let mut saved_ids = Vec::new();
     for item in staged.items {
-        if let Some(sel) = &req.selected_indices
-            && !sel.contains(&item.index)
-        {
+        let (ov_title, ov_action) = overrides.remove(&item.index).unwrap_or((None, None));
+        let action = ov_action.unwrap_or_else(|| {
+            if let Some(sel) = &req.selected_indices
+                && !sel.contains(&item.index)
+            {
+                return "skip".to_string();
+            }
+            item.action.clone()
+        });
+        if action == "skip" {
             continue;
         }
-        if item.status == "duplicate" {
-            continue;
-        }
-        let title = mask_secrets(&item.title)
-            .map(|r| r.text)
+        let raw_title = ov_title
+            .filter(|t| !t.trim().is_empty())
             .unwrap_or(item.title);
+        let title = mask_secrets(&raw_title)
+            .map(|r| r.text)
+            .unwrap_or(raw_title);
         let body = mask_secrets(&item.body)
             .map(|r| r.text)
             .unwrap_or(item.body);
@@ -1059,6 +1123,18 @@ async fn api_import_confirm(
             token_count: body.split_whitespace().count(),
             embedding: emb,
         }];
+        if action == "update"
+            && let Some(existing_id) = item.existing_note_id
+        {
+            if state
+                .storage
+                .update_note(existing_id, &body, &chunks)
+                .is_ok()
+            {
+                saved_ids.push(existing_id);
+                continue;
+            }
+        }
         if let Ok(sr) = state
             .storage
             .save_note(&title, "note", &item.tags, &body, &chunks)
@@ -1134,10 +1210,17 @@ fn extract_scanned_pdf(
 }
 
 fn run_cli_extractor(bin: &str, args: &[&str]) -> Result<String, String> {
-    let out = std::process::Command::new(bin)
-        .args(args)
-        .output()
-        .map_err(|e| format!("{bin} not available ({e})"))?;
+    let out = std::process::Command::new(bin).args(args).output().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            match bin {
+                "tesseract" => "OCR unavailable: 'tesseract' is not installed. Install tesseract-ocr (e.g. sudo apt-get install tesseract-ocr) to extract text from images or scanned PDFs.".to_string(),
+                "pdftotext" | "pdftoppm" => format!("PDF extraction unavailable: '{bin}' is not installed. Install poppler-utils (e.g. sudo apt-get install poppler-utils) to extract text from PDFs."),
+                _ => format!("{bin} not installed or not in PATH ({e})"),
+            }
+        } else {
+            format!("{bin} failed to start ({e})")
+        }
+    })?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         return Err(format!("{bin} failed: {}", err.trim()));
@@ -1210,21 +1293,117 @@ fn split_topics(default_title: &str, raw: &str) -> Vec<(String, String)> {
     sections
 }
 
+fn make_unique_title(
+    base: &str,
+    existing_titles: &std::collections::HashSet<String>,
+) -> String {
+    let clean = base.trim();
+    let clean = if clean.is_empty() || clean.eq_ignore_ascii_case("Pasted Note") {
+        "Imported Note"
+    } else {
+        clean
+    };
+    if !existing_titles.contains(&clean.to_ascii_lowercase()) {
+        return clean.to_string();
+    }
+    for n in 2..=999 {
+        let candidate = format!("{clean} ({n})");
+        if !existing_titles.contains(&candidate.to_ascii_lowercase()) {
+            return candidate;
+        }
+    }
+    format!("{clean} ({})", random_hex_32())
+}
+
+fn suggest_titles(
+    source_name: Option<&str>,
+    raw_title: &str,
+    body: &str,
+    existing_titles: &mut std::collections::HashSet<String>,
+) -> (String, Vec<String>) {
+    let mut candidates: Vec<String> = Vec::new();
+    let rt = raw_title.trim();
+    if !rt.is_empty() && !rt.eq_ignore_ascii_case("Pasted Note") {
+        candidates.push(rt.to_string());
+    }
+    for line in body.lines() {
+        let t = line.trim();
+        if let Some(h) = t
+            .strip_prefix("### ")
+            .or_else(|| t.strip_prefix("## "))
+            .or_else(|| t.strip_prefix("# "))
+        {
+            let h = h.trim();
+            if !h.is_empty() && !h.eq_ignore_ascii_case("Pasted Note") {
+                candidates.push(h.chars().take(80).collect());
+                break;
+            }
+        }
+    }
+    for line in body.lines() {
+        let t = line
+            .trim()
+            .trim_start_matches('#')
+            .trim_start_matches('-')
+            .trim_start_matches('*')
+            .trim();
+        if !t.is_empty() && !t.eq_ignore_ascii_case("Pasted Note") {
+            let snippet: String = t.chars().take(60).collect();
+            candidates.push(snippet);
+            break;
+        }
+    }
+    if let Some(src) = source_name {
+        let stem = src
+            .rsplit_once('.')
+            .map(|(s, _)| s)
+            .unwrap_or(src)
+            .trim();
+        if !stem.is_empty() && !stem.eq_ignore_ascii_case("Pasted Note") {
+            candidates.push(stem.chars().take(80).collect());
+        }
+    }
+    candidates.push("Imported Note".to_string());
+
+    let mut unique_suggestions: Vec<String> = Vec::new();
+    let mut seen_lower: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for cand in candidates {
+        let u = make_unique_title(&cand, existing_titles);
+        let key = u.to_ascii_lowercase();
+        if seen_lower.insert(key) {
+            unique_suggestions.push(u);
+            if unique_suggestions.len() >= 3 {
+                break;
+            }
+        }
+    }
+    let primary = unique_suggestions
+        .first()
+        .cloned()
+        .unwrap_or_else(|| make_unique_title("Imported Note", existing_titles));
+    existing_titles.insert(primary.to_ascii_lowercase());
+    (primary, unique_suggestions)
+}
+
 fn classify_against_storage(
     storage: &Storage,
     title: &str,
     body: &str,
 ) -> (String, Option<i64>, Option<String>) {
+    let trimmed_body = body.trim();
     if let Ok(recent) = storage.recent_notes(200) {
+        // 1. Content-based duplicate detection (independent of title)
+        for n in &recent {
+            if let Ok(Some(detail)) = storage.get_note(n.id, None)
+                && detail.markdown.trim() == trimmed_body
+            {
+                return ("duplicate".to_string(), Some(n.id), Some(n.title.clone()));
+            }
+        }
+        // 2. Title-based conflict detection (same title, different content)
         for n in recent {
             if n.title.eq_ignore_ascii_case(title.trim()) {
-                if let Ok(Some(detail)) = storage.get_note(n.id, None) {
-                    if detail.markdown.trim() == body.trim() {
-                        return ("duplicate".to_string(), Some(n.id), Some(n.title));
-                    }
-                    return ("conflict".to_string(), Some(n.id), Some(n.title));
-                }
-                return ("update".to_string(), Some(n.id), Some(n.title));
+                return ("conflict".to_string(), Some(n.id), Some(n.title));
             }
         }
     }
@@ -1452,6 +1631,7 @@ button.sec{background:var(--surface);color:var(--ink)}
 }
 </style></head>
 <body>
+__LOGIN_OFF_BANNER__
 <header>
   <h2>Arivu Knowledge Base</h2>
   <div class="row">
@@ -1570,13 +1750,39 @@ async function previewImport() {
   for (const f of document.getElementById('files').files) fd.append('file', f);
   const r = await fetch('/ui/api/import/preview', { method: 'POST', headers: {'X-CSRF-Token': CSRF}, body: fd });
   const j = await r.json();
-  if (!r.ok) { document.getElementById('preview').textContent = j.error || 'Preview failed'; return; }
-  document.getElementById('preview').innerHTML = (j.items||[]).map(i => `<div>[${esc(i.status)}] <b>${esc(i.title)}</b> (masked: ${i.masked_secrets_count})</div>`).join('') +
+  if (!r.ok) {
+    const details = (j.details && j.details.length) ? (' — ' + j.details.join('; ')) : '';
+    document.getElementById('preview').textContent = (j.error || 'Preview failed') + details;
+    return;
+  }
+  window._stagedItems = j.items || [];
+  document.getElementById('preview').innerHTML = window._stagedItems.map(i => {
+    const chips = (i.suggestions || []).map(s => `<button type="button" class="sec" style="padding:2px 6px;font-size:12px" onclick="document.getElementById('stageTitle_${i.index}').value=this.textContent">${esc(s)}</button>`).join(' ');
+    const canUpdate = i.existing_note_id != null;
+    return `<div style="border:1px solid #444;padding:8px;margin-top:6px">
+      <div class="row">
+        <span>[${esc(i.status)}]</span>
+        <input id="stageTitle_${i.index}" value="${esc(i.title)}" style="flex:1;min-width:180px" />
+        <select id="stageAction_${i.index}">
+          <option value="new" ${i.action==='new'?'selected':''}>new</option>
+          ${canUpdate ? `<option value="update" ${i.action==='update'?'selected':''}>update</option>` : ''}
+          <option value="skip" ${i.action==='skip'?'selected':''}>skip</option>
+        </select>
+        <span>(masked: ${i.masked_secrets_count})</span>
+      </div>
+      <div class="row" style="margin-top:4px;gap:4px">Suggestions: ${chips}</div>
+    </div>`;
+  }).join('') +
     `<div class="row" style="margin-top:8px"><button onclick="confirmImport('${j.staging_id}')">Confirm & Save</button><button class="sec" onclick="cancelImport('${j.staging_id}')">Cancel</button></div>`;
 }
 
 async function confirmImport(sid) {
-  await fetch('/ui/api/import/confirm', { method: 'POST', headers: {'Content-Type': 'application/json', 'X-CSRF-Token': CSRF}, body: JSON.stringify({staging_id: sid}) });
+  const items = (window._stagedItems || []).map(i => ({
+    index: i.index,
+    title: document.getElementById('stageTitle_' + i.index)?.value || i.title,
+    action: document.getElementById('stageAction_' + i.index)?.value || i.action
+  }));
+  await fetch('/ui/api/import/confirm', { method: 'POST', headers: {'Content-Type': 'application/json', 'X-CSRF-Token': CSRF}, body: JSON.stringify({staging_id: sid, items}) });
   document.getElementById('preview').innerHTML = 'Imported!';
   document.getElementById('paste').value = '';
   loadNotes(0);
@@ -1591,3 +1797,25 @@ function esc(s){return String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&l
 init();
 </script>
 </body></html>"#;
+
+#[cfg(test)]
+mod tests {
+    use super::suggest_titles;
+    use std::collections::HashSet;
+
+    #[test]
+    fn suggest_titles_never_pasted_note_and_unique() {
+        let mut existing = HashSet::new();
+        existing.insert("meeting notes".to_string());
+        let (primary, suggestions) = suggest_titles(
+            Some("notes.md"),
+            "Pasted Note",
+            "# Meeting Notes\nAction items for Q4",
+            &mut existing,
+        );
+        assert_ne!(primary, "Pasted Note");
+        assert_eq!(primary, "Meeting Notes (2)");
+        assert!(!suggestions.is_empty() && suggestions.len() <= 3);
+        assert!(suggestions.iter().all(|s| s != "Pasted Note"));
+    }
+}
