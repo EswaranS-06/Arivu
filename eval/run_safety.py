@@ -263,7 +263,13 @@ def run_all_tests(temp_dir: Path, token: str, log_path: Path) -> list[tuple[str,
                 "markdown": f"Here is a test value: {secret_val}",
             },
         )
-        record(f"secret block: {label}", not ok, "rejected" if not ok else f"UNEXPECTEDLY SAVED: {res}")
+        if ok and isinstance(res, dict) and "id" in res:
+            g_ok, g_res = client.call_tool("memory_get", {"id": res["id"]})
+            md = g_res.get("markdown", "") if isinstance(g_res, dict) else ""
+            masked_ok = g_ok and "[MASKED:" in md
+            record(f"secret mask: {label}", masked_ok, "masked" if masked_ok else f"NOT MASKED: {md}")
+        else:
+            record(f"secret mask: {label}", False, f"unexpected error: {res}")
 
     # 3. Input limits
     huge_md = "A" * (128 * 1024 + 1)

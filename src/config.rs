@@ -38,6 +38,7 @@ pub struct AppConfig {
     pub rate_limit_per_min: u32,
     pub rate_burst: u32,
     pub trust_proxy: bool,
+    pub web_no_auth: bool,
 }
 
 impl AppConfig {
@@ -158,6 +159,14 @@ impl AppConfig {
         let trust_proxy = std::env::var("TRUST_PROXY")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
+        let web_no_auth = std::env::var("WEB_NO_AUTH")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        if web_no_auth && !bind_raw.trim().starts_with("127.0.0.1:") {
+            return Err(format!(
+                "WEB_NO_AUTH=1 is only allowed when BIND_ADDR starts with 127.0.0.1: (got '{bind_raw}')"
+            ));
+        }
 
         Ok(Self {
             bind_addr,
@@ -195,6 +204,7 @@ impl AppConfig {
             rate_limit_per_min,
             rate_burst,
             trust_proxy,
+            web_no_auth,
         })
     }
 
@@ -204,6 +214,10 @@ impl AppConfig {
 
     pub fn token_hash_path(&self) -> PathBuf {
         self.data_dir.join("token.sha256")
+    }
+
+    pub fn passphrase_hash_path(&self) -> PathBuf {
+        self.data_dir.join("passphrase.argon2")
     }
 
     pub fn model_cache_dir(&self) -> PathBuf {

@@ -32,7 +32,7 @@
 
 ### Prerequisites
 
-- Rust toolchain (`edition = 2024`, e.g. `rustc 1.85+`)
+- Rust toolchain (`edition = 2024`, `rustc 1.92+`)
 - C/C++ build tools and `pkg-config` for bundled SQLite / ONNX dependencies
 
 ### Build & Initialize Token

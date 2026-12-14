@@ -482,7 +482,7 @@ impl ModelEngine {
         let mut lo = 0usize;
         let mut hi = text.len();
         while lo < hi {
-            let mid = text.floor_char_boundary((lo + hi + 1) / 2);
+            let mid = text.floor_char_boundary((lo + hi).div_ceil(2));
             if mid == lo {
                 break;
             }
@@ -512,7 +512,7 @@ pub fn one_line_summary(content: &str, section: &str, max_chars: usize) -> Strin
         picked = section.trim();
     }
     let cleaned: String = picked
-        .trim_start_matches(|c: char| c == '-' || c == '*' || c == '>' || c == ' ')
+        .trim_start_matches(['-', '*', '>', ' '])
         .replace(['*', '`'], "");
     let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut iter = collapsed.chars();
