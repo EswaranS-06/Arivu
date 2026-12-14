@@ -47,6 +47,14 @@ pub struct StagedItem {
     pub existing_note_id: Option<i64>,
     pub existing_title: Option<String>,
     pub masked_secrets_count: usize,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub keywords: Vec<String>,
+    #[serde(default)]
+    pub change_log: Vec<String>,
+    #[serde(default)]
+    pub related_note_ids: Vec<i64>,
 }
 
 struct StagedImport {
@@ -150,6 +158,7 @@ pub fn ui_router(state: Arc<WebUiState>) -> Router {
         .route("/ui/api/import/preview", post(api_import_preview))
         .route("/ui/api/import/confirm", post(api_import_confirm))
         .route("/ui/api/import/cancel", post(api_import_cancel))
+        .route("/ui/api/compact", post(api_compact_memory))
         .with_state(state)
 }
 
@@ -1201,26 +1210,93 @@ async fn api_import_preview(
         } else {
             Some(source_name.as_str())
         };
-        for (raw_title, body) in split_topics(&source_name, &raw_text) {
+        for (raw_title, raw_body) in split_topics(&source_name, &raw_text) {
+            let masked_raw_body =
+                mask_secrets(&raw_body).unwrap_or_else(|_| crate::secrets::MaskResult {
+                    text: raw_body.clone(),
+                    masked_count: 0,
+                    masked_types: vec![],
+                });
+            let cleaned_body =
+                crate::webui_rag::clean_chat_noise_and_repeats(&masked_raw_body.text);
+            if cleaned_body.trim().is_empty() {
+                continue;
+            }
             let (auto_title, suggestions) =
-                suggest_titles(src_opt, &raw_title, &body, &mut existing_titles);
+                suggest_titles(src_opt, &raw_title, &cleaned_body, &mut existing_titles);
             let masked_title =
                 mask_secrets(&auto_title).unwrap_or_else(|_| crate::secrets::MaskResult {
                     text: auto_title.clone(),
                     masked_count: 0,
                     masked_types: vec![],
                 });
-            let masked_body = mask_secrets(&body).unwrap_or_else(|_| crate::secrets::MaskResult {
-                text: body.clone(),
-                masked_count: 0,
-                masked_types: vec![],
-            });
-            let masked_count = masked_title.masked_count + masked_body.masked_count;
-            let (status, existing_id, existing_title) =
-                classify_against_storage(&state.storage, &masked_title.text, &masked_body.text);
+            let masked_count = masked_title.masked_count + masked_raw_body.masked_count;
+
+            let mut ek = crate::webui_rag::extract_knowledge(&masked_title.text, &cleaned_body);
+
+            let (mut status, mut existing_id, mut existing_title) =
+                classify_against_storage(&state.storage, &masked_title.text, &cleaned_body);
+
+            // Embedder + reranker matching against existing notes
+            let mut related_note_ids: Vec<i64> = Vec::new();
+            if let Ok(emb) = state
+                .models
+                .embed_query(&format!("{}\n{}", masked_title.text, ek.summary))
+                .await
+                && let Ok(hits) = state.storage.search_candidates(&masked_title.text, &emb, 5)
+            {
+                let mut docs: Vec<String> = Vec::new();
+                let mut hit_meta: Vec<(i64, String, String)> = Vec::new();
+                for h in hits {
+                    if let Ok(Some(n)) = state.storage.get_note(h.note_id, None) {
+                        docs.push(format!("{}\n{}", n.title, n.markdown));
+                        hit_meta.push((n.id, n.title, n.markdown));
+                    }
+                }
+                if !docs.is_empty()
+                    && let Ok(reranked) = state
+                        .models
+                        .rerank(masked_title.text.clone(), docs, 3)
+                        .await
+                {
+                    for rr in reranked {
+                        if let Some((nid, ntitle, _nbody)) = hit_meta.get(rr.index) {
+                            if existing_id.is_none() && rr.score > 0.5 && status == "new" {
+                                status = "conflict".to_string();
+                                existing_id = Some(*nid);
+                                existing_title = Some(ntitle.clone());
+                            } else if Some(*nid) != existing_id && rr.score > 0.25 {
+                                related_note_ids.push(*nid);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(eid) = existing_id
+                && let Ok(Some(existing_note)) = state.storage.get_note(eid, None)
+            {
+                let changes =
+                    crate::webui_rag::detect_fact_changes(&existing_note.markdown, &cleaned_body);
+                if !changes.is_empty() {
+                    ek.change_log = changes;
+                    if status == "new" {
+                        status = "update".to_string();
+                    }
+                }
+            }
+
+            let formatted_body = crate::webui_rag::format_structured_note(&ek);
+            let mut tags = vec!["imported".to_string()];
+            for kw in &ek.keywords {
+                if !tags.contains(kw) {
+                    tags.push(kw.clone());
+                }
+            }
+
             let default_action = match status.as_str() {
                 "duplicate" => "skip",
-                "conflict" => "update",
+                "conflict" | "update" => "update",
                 _ => "new",
             }
             .to_string();
@@ -1228,13 +1304,17 @@ async fn api_import_preview(
                 index: idx,
                 title: masked_title.text,
                 suggestions,
-                body: masked_body.text,
-                tags: vec!["imported".to_string()],
+                body: formatted_body,
+                tags,
                 status,
                 action: default_action,
                 existing_note_id: existing_id,
                 existing_title,
                 masked_secrets_count: masked_count,
+                summary: ek.summary,
+                keywords: ek.keywords,
+                change_log: ek.change_log,
+                related_note_ids,
             });
             idx += 1;
         }
@@ -1331,19 +1411,38 @@ async fn api_import_confirm(
         let body = mask_secrets(&item.body)
             .map(|r| r.text)
             .unwrap_or(item.body);
-        let emb = state
+        let chunks = match state
             .models
-            .embed_query(&format!("{title}\n{body}"))
+            .chunk_and_embed(title.clone(), body.clone())
             .await
-            .unwrap_or_else(|_| vec![0.0; state.models.vector_dim]);
-        let chunks = vec![NewChunk {
-            section: title.clone(),
-            content: body.clone(),
-            summary: String::new(),
-            fts_content: body.clone(),
-            token_count: body.split_whitespace().count(),
-            embedding: emb,
-        }];
+        {
+            Ok(pieces) if !pieces.is_empty() => pieces
+                .into_iter()
+                .map(|(p, emb)| NewChunk {
+                    section: p.section,
+                    content: p.content.clone(),
+                    summary: item.summary.clone(),
+                    fts_content: p.content,
+                    token_count: p.token_count,
+                    embedding: emb,
+                })
+                .collect(),
+            _ => {
+                let emb = state
+                    .models
+                    .embed_query(&format!("{title}\n{body}"))
+                    .await
+                    .unwrap_or_else(|_| vec![0.0; state.models.vector_dim]);
+                vec![NewChunk {
+                    section: title.clone(),
+                    content: body.clone(),
+                    summary: item.summary.clone(),
+                    fts_content: body.clone(),
+                    token_count: body.split_whitespace().count(),
+                    embedding: emb,
+                }]
+            }
+        };
         if action == "update"
             && let Some(existing_id) = item.existing_note_id
             && state
@@ -1351,6 +1450,14 @@ async fn api_import_confirm(
                 .update_note(existing_id, &body, &chunks)
                 .is_ok()
         {
+            if !item.related_note_ids.is_empty() {
+                let links: Vec<(i64, String)> = item
+                    .related_note_ids
+                    .iter()
+                    .map(|&rid| (rid, "related".to_string()))
+                    .collect();
+                let _ = state.storage.upsert_manual_links(existing_id, &links);
+            }
             saved_ids.push(existing_id);
             continue;
         }
@@ -1358,6 +1465,14 @@ async fn api_import_confirm(
             .storage
             .save_note(&title, "note", &item.tags, &body, &chunks)
         {
+            if !item.related_note_ids.is_empty() {
+                let links: Vec<(i64, String)> = item
+                    .related_note_ids
+                    .iter()
+                    .map(|&rid| (rid, "related".to_string()))
+                    .collect();
+                let _ = state.storage.upsert_manual_links(sr.id, &links);
+            }
             saved_ids.push(sr.id);
         }
     }
@@ -1388,6 +1503,92 @@ async fn api_import_cancel(
         let _ = std::fs::remove_dir_all(dir);
     }
     Json(serde_json::json!({ "ok": true })).into_response()
+}
+
+#[derive(Deserialize)]
+struct CompactMemoryReq {
+    size: Option<String>, // "1500" | "5000" | "custom"
+    custom_chars: Option<usize>,
+    note_ids: Option<Vec<i64>>,
+    query: Option<String>,
+}
+
+async fn api_compact_memory(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Json(req): Json<CompactMemoryReq>,
+) -> Response {
+    let Some((_, session)) = get_session(&state, &headers) else {
+        return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
+    };
+    if !verify_csrf(&session, &headers) {
+        return (StatusCode::FORBIDDEN, "Invalid CSRF token").into_response();
+    }
+
+    let target_chars = match req.size.as_deref() {
+        Some("1500") => 1500,
+        Some("5000") => 5000,
+        Some("custom") => req.custom_chars.unwrap_or(2500),
+        _ => req.custom_chars.unwrap_or(1500),
+    }
+    .clamp(200, 50_000);
+
+    let mut notes_data: Vec<(i64, String, String)> = Vec::new();
+    if let Some(ids) = &req.note_ids
+        && !ids.is_empty()
+    {
+        for &id in ids {
+            if let Ok(Some(n)) = state.storage.get_note(id, None) {
+                notes_data.push((n.id, n.title, n.markdown));
+            }
+        }
+    } else if let Some(q) = req.query.as_deref().filter(|s| !s.trim().is_empty()) {
+        if let Ok(emb) = state.models.embed_query(q).await
+            && let Ok(hits) = state.storage.search_candidates(q, &emb, 12)
+        {
+            for h in hits {
+                if let Ok(Some(n)) = state.storage.get_note(h.note_id, None)
+                    && !notes_data.iter().any(|(id, _, _)| *id == n.id)
+                {
+                    notes_data.push((n.id, n.title, n.markdown));
+                }
+            }
+        }
+        if notes_data.is_empty()
+            && let Ok(recent) = state.storage.recent_notes(20)
+        {
+            let ql = q.to_ascii_lowercase();
+            for s in recent {
+                if let Ok(Some(n)) = state.storage.get_note(s.id, None)
+                    && (n.title.to_ascii_lowercase().contains(&ql)
+                        || n.markdown.to_ascii_lowercase().contains(&ql))
+                {
+                    notes_data.push((n.id, n.title, n.markdown));
+                }
+            }
+        }
+    } else if let Ok(recent) = state.storage.recent_notes(15) {
+        for s in recent {
+            if let Ok(Some(n)) = state.storage.get_note(s.id, None) {
+                notes_data.push((n.id, n.title, n.markdown));
+            }
+        }
+    }
+
+    let source_note_ids: Vec<i64> = notes_data.iter().map(|(id, _, _)| *id).collect();
+    let (compacted, dropped_repeats) =
+        crate::webui_rag::compact_notes(&notes_data, target_chars, req.query.as_deref());
+    let char_count = compacted.len();
+
+    Json(serde_json::json!({
+        "ok": true,
+        "compacted": compacted,
+        "char_count": char_count,
+        "target_chars": target_chars,
+        "source_note_ids": source_note_ids,
+        "dropped_repeats": dropped_repeats
+    }))
+    .into_response()
 }
 
 fn extract_scanned_pdf(
