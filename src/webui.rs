@@ -138,6 +138,14 @@ pub fn ui_router(state: Arc<WebUiState>) -> Router {
             get(api_get_note).post(api_update_note),
         )
         .route("/ui/api/notes/{id}/archive", post(api_archive_note))
+        .route("/ui/api/notes/{id}/restore", post(api_restore_note))
+        .route("/ui/api/notes/{id}/append", post(api_append_note))
+        .route("/ui/api/notes/{id}/history", get(api_note_history))
+        .route("/ui/api/notes/{id}/links", post(api_add_note_link))
+        .route(
+            "/ui/api/notes/{id}/links/{to_id}",
+            axum::routing::delete(api_remove_note_link),
+        )
         .route("/ui/api/notes/{id}/export", get(api_export_note))
         .route("/ui/api/import/preview", post(api_import_preview))
         .route("/ui/api/import/confirm", post(api_import_confirm))
@@ -261,7 +269,12 @@ async fn ui_index(State(state): State<Arc<WebUiState>>, headers: HeaderMap) -> R
     } else {
         ""
     };
-    Html(APP_HTML.replace("__LOGIN_OFF_BANNER__", banner)).into_response()
+    let mut resp = Html(APP_HTML.replace("__LOGIN_OFF_BANNER__", banner)).into_response();
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("private, max-age=60"),
+    );
+    resp
 }
 
 async fn ui_setup_page(State(state): State<Arc<WebUiState>>) -> Response {
@@ -648,6 +661,7 @@ async fn api_me(State(state): State<Arc<WebUiState>>, headers: HeaderMap) -> Res
 struct ListQuery {
     archived: Option<u8>,
     limit: Option<usize>,
+    offset: Option<usize>,
 }
 
 async fn api_list_notes(
@@ -658,33 +672,39 @@ async fn api_list_notes(
     if get_session(&state, &headers).is_none() {
         return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
     }
-    let limit = q.limit.unwrap_or(50).min(200);
+    let limit = q.limit.unwrap_or(50).clamp(1, 200);
+    let offset = q.offset.unwrap_or(0);
     let show_archived = q.archived.unwrap_or(0) == 1;
-    let notes = match state.storage.recent_notes(limit * 2) {
-        Ok(n) => n,
+    let (notes, total) = match state
+        .storage
+        .list_notes_paginated(show_archived, offset, limit)
+    {
+        Ok(res) => res,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     };
-    let mut items = Vec::new();
+    let mut items = Vec::with_capacity(notes.len());
     for n in notes {
         let rf = state
             .storage
             .get_note_row_fields("default", n.id)
             .unwrap_or_default();
-        let is_archived = rf.work_status.eq_ignore_ascii_case("archived");
-        if is_archived == show_archived {
-            items.push(serde_json::json!({
-                "id": n.id,
-                "title": n.title,
-                "tags": n.tags,
-                "updated_at": n.updated_at,
-                "status": if rf.work_status.is_empty() { "active" } else { rf.work_status.as_str() },
-            }));
-            if items.len() >= limit {
-                break;
-            }
-        }
+        items.push(serde_json::json!({
+            "id": n.id,
+            "title": n.title,
+            "tags": n.tags,
+            "updated_at": n.updated_at,
+            "status": if rf.work_status.is_empty() { "active" } else { rf.work_status.as_str() },
+        }));
     }
-    Json(serde_json::json!({ "notes": items })).into_response()
+    let has_more = offset + items.len() < total;
+    Json(serde_json::json!({
+        "notes": items,
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "has_more": has_more,
+    }))
+    .into_response()
 }
 
 #[derive(Deserialize)]
@@ -715,17 +735,43 @@ async fn api_search_notes(
             Ok(c) => c,
             Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
         };
+    let terms: Vec<String> = query_str
+        .split_whitespace()
+        .map(|s| {
+            s.trim_matches(|c: char| !c.is_alphanumeric())
+                .to_lowercase()
+        })
+        .filter(|s| s.len() >= 2)
+        .collect();
+    let mut any_strong = false;
     let notes: Vec<_> = candidates
         .into_iter()
         .map(|c| {
+            let matching_lines: Vec<String> = c
+                .content
+                .lines()
+                .filter(|line| {
+                    let low = line.to_lowercase();
+                    !terms.is_empty() && terms.iter().any(|t| low.contains(t))
+                })
+                .take(3)
+                .map(|l| l.trim().chars().take(160).collect())
+                .collect();
+            let title_low = c.title.to_lowercase();
+            let title_hit = !terms.is_empty() && terms.iter().any(|t| title_low.contains(t));
+            if !matching_lines.is_empty() || title_hit {
+                any_strong = true;
+            }
             serde_json::json!({
                 "id": c.note_id,
                 "title": c.title,
                 "snippet": c.content.chars().take(180).collect::<String>(),
+                "matching_lines": matching_lines,
             })
         })
         .collect();
-    Json(serde_json::json!({ "notes": notes })).into_response()
+    let no_match = notes.is_empty() || (!terms.is_empty() && !any_strong);
+    Json(serde_json::json!({ "notes": notes, "no_match": no_match })).into_response()
 }
 
 async fn api_get_note(
@@ -745,6 +791,12 @@ async fn api_get_note(
         .storage
         .get_note_row_fields("default", id)
         .unwrap_or_default();
+    let links = state.storage.get_note_links(id).unwrap_or_default();
+    let aliases = state
+        .storage
+        .get_note_aliases("default", &detail.title)
+        .unwrap_or_default();
+    let history_count = state.storage.history_count(id).unwrap_or(0);
     Json(serde_json::json!({
         "id": detail.id,
         "title": detail.title,
@@ -753,6 +805,14 @@ async fn api_get_note(
         "created_at": detail.created_at,
         "updated_at": detail.updated_at,
         "status": if rf.work_status.is_empty() { "active" } else { rf.work_status.as_str() },
+        "next_step": rf.next_step,
+        "work_status": if rf.work_status.is_empty() { "active" } else { rf.work_status.as_str() },
+        "needs_review": rf.needs_review,
+        "created_by": rf.created_by,
+        "updated_by": rf.updated_by,
+        "aliases": aliases,
+        "links": links,
+        "history_count": history_count,
     }))
     .into_response()
 }
@@ -762,6 +822,12 @@ struct UpdateNoteReq {
     title: String,
     body: String,
     status: Option<String>,
+    next_step: Option<String>,
+    work_status: Option<String>,
+    needs_review: Option<bool>,
+    created_by: Option<String>,
+    updated_by: Option<String>,
+    aliases: Option<Vec<String>>,
 }
 
 async fn api_update_note(
@@ -786,7 +852,7 @@ async fn api_update_note(
         .await
         .unwrap_or_else(|_| vec![0.0; state.models.vector_dim]);
     let chunks = vec![NewChunk {
-        section: masked_title,
+        section: masked_title.clone(),
         content: masked_body.clone(),
         summary: String::new(),
         fts_content: masked_body.clone(),
@@ -795,16 +861,27 @@ async fn api_update_note(
     }];
     match state.storage.update_note(id, &masked_body, &chunks) {
         Ok(_) => {
-            if let Some(status) = req.status {
+            let ws = req.work_status.as_deref().or(req.status.as_deref());
+            if req.next_step.is_some()
+                || ws.is_some()
+                || req.needs_review.is_some()
+                || req.created_by.is_some()
+                || req.updated_by.is_some()
+            {
                 let _ = state.storage.update_note_row_fields(
                     "default",
                     id,
-                    None,
-                    Some(&status),
-                    None,
-                    None,
-                    None,
+                    req.next_step.as_deref(),
+                    ws,
+                    req.needs_review,
+                    req.created_by.as_deref(),
+                    req.updated_by.as_deref(),
                 );
+            }
+            if let Some(aliases) = req.aliases {
+                let _ = state
+                    .storage
+                    .upsert_lookup_words("default", &masked_title, &aliases, id);
             }
             Json(serde_json::json!({ "ok": true })).into_response()
         }
@@ -833,6 +910,150 @@ async fn api_archive_note(
         None,
     ) {
         Ok(_) => Json(serde_json::json!({ "ok": true, "status": "archived" })).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    }
+}
+
+async fn api_restore_note(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    let Some((_, session)) = get_session(&state, &headers) else {
+        return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
+    };
+    if !verify_csrf(&session, &headers) {
+        return (StatusCode::FORBIDDEN, "Invalid CSRF token").into_response();
+    }
+    match state.storage.update_note_row_fields(
+        "default",
+        id,
+        None,
+        Some("active"),
+        None,
+        None,
+        None,
+    ) {
+        Ok(_) => Json(serde_json::json!({ "ok": true, "status": "active" })).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct AppendNoteReq {
+    text: String,
+}
+
+async fn api_append_note(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(req): Json<AppendNoteReq>,
+) -> Response {
+    let Some((_, session)) = get_session(&state, &headers) else {
+        return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
+    };
+    if !verify_csrf(&session, &headers) {
+        return (StatusCode::FORBIDDEN, "Invalid CSRF token").into_response();
+    }
+    let detail = match state.storage.get_note(id, None) {
+        Ok(Some(d)) => d,
+        Ok(None) => return (StatusCode::NOT_FOUND, "Note not found").into_response(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    };
+    let masked_add = mask_secrets(&req.text).map(|r| r.text).unwrap_or(req.text);
+    let new_body = if detail.markdown.trim().is_empty() {
+        masked_add
+    } else {
+        format!("{}\n\n{}", detail.markdown.trim_end(), masked_add)
+    };
+    let emb = state
+        .models
+        .embed_query(&format!("{}\n{}", detail.title, new_body))
+        .await
+        .unwrap_or_else(|_| vec![0.0; state.models.vector_dim]);
+    let chunks = vec![NewChunk {
+        section: detail.title,
+        content: new_body.clone(),
+        summary: String::new(),
+        fts_content: new_body.clone(),
+        token_count: new_body.split_whitespace().count(),
+        embedding: emb,
+    }];
+    match state.storage.update_note(id, &new_body, &chunks) {
+        Ok(_) => Json(serde_json::json!({ "ok": true, "body": new_body })).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    }
+}
+
+async fn api_note_history(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    if get_session(&state, &headers).is_none() {
+        return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
+    }
+    match state.storage.get_note_history(id, 20) {
+        Ok(rows) => {
+            let items: Vec<_> = rows
+                .into_iter()
+                .map(|(hid, title, saved_at, md)| {
+                    serde_json::json!({
+                        "id": hid,
+                        "title": title,
+                        "saved_at": saved_at,
+                        "snippet": md.chars().take(160).collect::<String>(),
+                    })
+                })
+                .collect();
+            Json(serde_json::json!({ "history": items })).into_response()
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct AddLinkReq {
+    to_note_id: i64,
+    kind: Option<String>,
+}
+
+async fn api_add_note_link(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(req): Json<AddLinkReq>,
+) -> Response {
+    let Some((_, session)) = get_session(&state, &headers) else {
+        return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
+    };
+    if !verify_csrf(&session, &headers) {
+        return (StatusCode::FORBIDDEN, "Invalid CSRF token").into_response();
+    }
+    let kind = req.kind.unwrap_or_else(|| "related".to_string());
+    match state
+        .storage
+        .upsert_manual_links(id, &[(req.to_note_id, kind)])
+    {
+        Ok(_) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    }
+}
+
+async fn api_remove_note_link(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Path((id, to_id)): Path<(i64, i64)>,
+) -> Response {
+    let Some((_, session)) = get_session(&state, &headers) else {
+        return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
+    };
+    if !verify_csrf(&session, &headers) {
+        return (StatusCode::FORBIDDEN, "Invalid CSRF token").into_response();
+    }
+    match state.storage.remove_note_link(id, to_id) {
+        Ok(removed) => Json(serde_json::json!({ "ok": true, "removed": removed })).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     }
 }
@@ -1125,15 +1346,13 @@ async fn api_import_confirm(
         }];
         if action == "update"
             && let Some(existing_id) = item.existing_note_id
-        {
-            if state
+            && state
                 .storage
                 .update_note(existing_id, &body, &chunks)
                 .is_ok()
-            {
-                saved_ids.push(existing_id);
-                continue;
-            }
+        {
+            saved_ids.push(existing_id);
+            continue;
         }
         if let Ok(sr) = state
             .storage
@@ -1293,10 +1512,7 @@ fn split_topics(default_title: &str, raw: &str) -> Vec<(String, String)> {
     sections
 }
 
-fn make_unique_title(
-    base: &str,
-    existing_titles: &std::collections::HashSet<String>,
-) -> String {
+fn make_unique_title(base: &str, existing_titles: &std::collections::HashSet<String>) -> String {
     let clean = base.trim();
     let clean = if clean.is_empty() || clean.eq_ignore_ascii_case("Pasted Note") {
         "Imported Note"
@@ -1354,11 +1570,7 @@ fn suggest_titles(
         }
     }
     if let Some(src) = source_name {
-        let stem = src
-            .rsplit_once('.')
-            .map(|(s, _)| s)
-            .unwrap_or(src)
-            .trim();
+        let stem = src.rsplit_once('.').map(|(s, _)| s).unwrap_or(src).trim();
         if !stem.is_empty() && !stem.eq_ignore_ascii_case("Pasted Note") {
             candidates.push(stem.chars().take(80).collect());
         }
@@ -1624,10 +1836,11 @@ button.sec{background:var(--surface);color:var(--ink)}
 .note:last-child{border-bottom:none}
 .note:hover{background:var(--warn)}
 @media (max-width:640px){
-  body{margin:14px auto}
+  body{margin:14px auto;padding:0 10px}
   header h2{font-size:20px}
   .row{width:100%}
-  .row button,.row input,.row select{flex:1 1 auto}
+  .row button,.row input,.row select,.card{flex:1 1 auto;min-width:0 !important;max-width:100%}
+  .card{width:100%;padding:12px}
 }
 </style></head>
 <body>
@@ -1663,6 +1876,11 @@ __LOGIN_OFF_BANNER__
   <div class="card" style="flex:1;min-width:300px">
     <h3>Notes</h3>
     <div id="list"></div>
+    <div class="row" id="pager" style="margin-top:10px;justify-content:space-between">
+      <button class="sec" id="prevBtn" onclick="prevPage()">Prev</button>
+      <span id="pageInfo" style="font-size:13px"></span>
+      <button class="sec" id="nextBtn" onclick="nextPage()">Next</button>
+    </div>
   </div>
   <div class="card" style="flex:1;min-width:320px" id="detail">
     <h3>Select a note</h3>
@@ -1672,13 +1890,17 @@ __LOGIN_OFF_BANNER__
 <script>
 let CSRF = '';
 let currentNoteId = null;
+let currentArchived = 0;
+let currentOffset = 0;
+const PAGE_LIMIT = 50;
+let lastTotal = 0;
 
 async function init() {
   const r = await fetch('/ui/api/me');
   if (!r.ok) { location.href = '/ui/login'; return; }
   const j = await r.json();
   CSRF = j.csrf_token;
-  loadNotes(0);
+  loadNotes(0, 0);
 }
 
 async function logout() {
@@ -1686,53 +1908,184 @@ async function logout() {
   location.href = '/ui/login';
 }
 
-async function loadNotes(archived) {
-  const r = await fetch('/ui/api/notes?archived=' + archived);
+async function loadNotes(archived, offset) {
+  currentArchived = archived ? 1 : 0;
+  currentOffset = offset || 0;
+  const r = await fetch('/ui/api/notes?archived=' + currentArchived + '&limit=' + PAGE_LIMIT + '&offset=' + currentOffset);
   const j = await r.json();
-  renderList(j.notes || []);
+  lastTotal = j.total || 0;
+  renderList(j.notes || [], false);
+  const start = lastTotal === 0 ? 0 : currentOffset + 1;
+  const end = Math.min(currentOffset + (j.notes || []).length, lastTotal);
+  document.getElementById('pageInfo').textContent = start + '-' + end + ' of ' + lastTotal;
+  document.getElementById('prevBtn').disabled = currentOffset <= 0;
+  document.getElementById('nextBtn').disabled = !j.has_more;
+}
+
+function prevPage() {
+  if (currentOffset > 0) loadNotes(currentArchived, Math.max(0, currentOffset - PAGE_LIMIT));
+}
+
+function nextPage() {
+  if (currentOffset + PAGE_LIMIT < lastTotal) loadNotes(currentArchived, currentOffset + PAGE_LIMIT);
 }
 
 async function searchNotes() {
   const q = document.getElementById('q').value;
   const r = await fetch('/ui/api/search?q=' + encodeURIComponent(q));
   const j = await r.json();
-  renderList(j.notes || []);
+  renderList(j.notes || [], !!j.no_match);
+  document.getElementById('pageInfo').textContent = 'Search results';
 }
 
-function renderList(notes) {
+function renderList(notes, noMatch) {
   const el = document.getElementById('list');
-  el.innerHTML = notes.map(n => `<div class="note" onclick="openNote(${n.id})"><b>${esc(n.title)}</b><br><small>${esc((n.tags||[]).join(', '))}</small></div>`).join('') || '<p>No notes</p>';
+  if (noMatch || !notes.length) {
+    el.innerHTML = '<p>No matching notes found (weak or empty match).</p>';
+    return;
+  }
+  el.innerHTML = notes.map(n => {
+    const lines = (n.matching_lines || []).map(l => `<div style="font-size:12px;color:#52525b;margin-top:2px">↳ ${esc(l)}</div>`).join('');
+    return `<div class="note" onclick="openNote(${n.id})"><b>${esc(n.title)}</b><br><small>${esc((n.tags||[]).join(', '))}</small>${lines}</div>`;
+  }).join('');
+}
+
+function parseSections(md) {
+  const lines = String(md || '').split('\n');
+  const secs = [];
+  let cur = { heading: '(Top)', start: 0, lines: [] };
+  lines.forEach((line, idx) => {
+    if (/^#{1,3}\s+/.test(line) && idx > 0) {
+      secs.push(cur);
+      cur = { heading: line.trim(), start: idx, lines: [line] };
+    } else {
+      cur.lines.push(line);
+    }
+  });
+  secs.push(cur);
+  return secs;
 }
 
 async function openNote(id) {
   currentNoteId = id;
   const r = await fetch('/ui/api/notes/' + id);
   const n = await r.json();
+  window._noteSections = parseSections(n.body);
+  const secOpts = window._noteSections.map((s, idx) => `<option value="${idx}">${esc(s.heading)}</option>`).join('');
+  const linksHtml = (n.links || []).map(l => `<div class="row" style="margin-top:4px"><button type="button" class="sec" style="padding:4px 8px;font-size:12px" onclick="openNote(${l.id})">${esc(l.title)} (${esc(l.kind)})</button><button type="button" class="sec" style="padding:4px 8px;font-size:12px" onclick="removeLink(${n.id},${l.id})">Remove</button></div>`).join('') || '<small>No links</small>';
+  const isArch = (n.work_status || n.status || '').toLowerCase() === 'archived';
   document.getElementById('detail').innerHTML = `
-    <input id="ed_title" value="${esc(n.title)}" style="width:100%;box-sizing:border-box;margin-bottom:8px" />
-    <textarea id="ed_body" rows="8" style="width:100%;box-sizing:border-box">${esc(n.body)}</textarea>
+    <input id="ed_title" value="${esc(n.title)}" style="width:100%;margin-bottom:8px" />
+    <textarea id="ed_body" rows="7" style="width:100%">${esc(n.body)}</textarea>
+    <div style="margin-top:8px;padding:8px;border:2px solid #111">
+      <div class="row"><b>Section Edit</b><select id="sec_sel" onchange="loadSection()">${secOpts}</select><button type="button" class="sec" onclick="applySection()">Apply Section</button></div>
+      <textarea id="sec_body" rows="3" style="width:100%;margin-top:6px"></textarea>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <input id="app_text" placeholder="Append text..." style="flex:1" />
+      <button type="button" class="sec" onclick="appendNote(${n.id})">Append</button>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <input id="ed_aliases" placeholder="Aliases (comma-separated)" value="${esc((n.aliases||[]).join(', '))}" style="flex:1" />
+    </div>
+    <div class="row" style="margin-top:8px">
+      <input id="rf_next_step" placeholder="Next step" value="${esc(n.next_step||'')}" style="flex:1" />
+      <input id="rf_status" placeholder="Status" value="${esc(n.work_status||n.status||'active')}" style="flex:1" />
+      <label style="display:flex;align-items:center;gap:4px;font-size:13px"><input id="rf_review" type="checkbox" ${n.needs_review?'checked':''} />Needs review</label>
+      <input id="rf_updated_by" placeholder="Updated by" value="${esc(n.updated_by||'')}" style="flex:1" />
+    </div>
     <div class="row" style="margin-top:8px">
       <button onclick="saveNote(${n.id})">Save</button>
-      <button class="sec" onclick="archiveNote(${n.id})">Archive</button>
+      ${isArch ? `<button class="sec" onclick="restoreNote(${n.id})">Restore</button>` : `<button class="sec" onclick="archiveNote(${n.id})">Archive</button>`}
       <select id="gpt_limit"><option value="1500">1500 chars</option><option value="5000" selected>5000 chars</option><option value="10000">10000 chars</option></select>
       <button class="sec" onclick="copyChatGPT(${n.id})">Copy for ChatGPT</button>
+      <button type="button" class="sec" onclick="loadHistory(${n.id})">History (${n.history_count||0})</button>
     </div>
+    <div style="margin-top:10px"><b>Links</b><div id="links_box">${linksHtml}</div>
+      <div class="row" style="margin-top:6px"><input id="link_to_id" type="number" placeholder="Target Note ID" style="width:140px" /><button type="button" class="sec" onclick="addLink(${n.id})">Add Link</button></div>
+    </div>
+    <div id="history_box" style="margin-top:8px"></div>
     <div id="msg" style="margin-top:8px"></div>`;
+  loadSection();
+}
+
+function loadSection() {
+  const idx = Number(document.getElementById('sec_sel')?.value || 0);
+  const sec = (window._noteSections || [])[idx];
+  if (sec) document.getElementById('sec_body').value = sec.lines.join('\n');
+}
+
+function applySection() {
+  const idx = Number(document.getElementById('sec_sel')?.value || 0);
+  if (!window._noteSections || !window._noteSections[idx]) return;
+  window._noteSections[idx].lines = document.getElementById('sec_body').value.split('\n');
+  document.getElementById('ed_body').value = window._noteSections.map(s => s.lines.join('\n')).join('\n');
+}
+
+async function appendNote(id) {
+  const text = document.getElementById('app_text').value;
+  if (!text.trim()) return;
+  const r = await fetch('/ui/api/notes/' + id + '/append', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json', 'X-CSRF-Token': CSRF},
+    body: JSON.stringify({text})
+  });
+  if (r.ok) { openNote(id); loadNotes(currentArchived, currentOffset); }
 }
 
 async function saveNote(id) {
+  const aliases = document.getElementById('ed_aliases').value.split(',').map(s => s.trim()).filter(Boolean);
   const r = await fetch('/ui/api/notes/' + id, {
     method: 'POST',
     headers: {'Content-Type': 'application/json', 'X-CSRF-Token': CSRF},
-    body: JSON.stringify({title: document.getElementById('ed_title').value, body: document.getElementById('ed_body').value})
+    body: JSON.stringify({
+      title: document.getElementById('ed_title').value,
+      body: document.getElementById('ed_body').value,
+      next_step: document.getElementById('rf_next_step').value,
+      work_status: document.getElementById('rf_status').value,
+      needs_review: document.getElementById('rf_review').checked,
+      updated_by: document.getElementById('rf_updated_by').value,
+      aliases
+    })
   });
   document.getElementById('msg').textContent = r.ok ? 'Saved' : 'Save failed';
-  loadNotes(0);
+  loadNotes(currentArchived, currentOffset);
 }
 
 async function archiveNote(id) {
   await fetch('/ui/api/notes/' + id + '/archive', { method: 'POST', headers: {'X-CSRF-Token': CSRF} });
-  loadNotes(0);
+  loadNotes(currentArchived, currentOffset);
+  openNote(id);
+}
+
+async function restoreNote(id) {
+  await fetch('/ui/api/notes/' + id + '/restore', { method: 'POST', headers: {'X-CSRF-Token': CSRF} });
+  loadNotes(currentArchived, currentOffset);
+  openNote(id);
+}
+
+async function addLink(id) {
+  const toId = Number(document.getElementById('link_to_id').value);
+  if (!toId) return;
+  await fetch('/ui/api/notes/' + id + '/links', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json', 'X-CSRF-Token': CSRF},
+    body: JSON.stringify({to_note_id: toId})
+  });
+  openNote(id);
+}
+
+async function removeLink(id, toId) {
+  await fetch('/ui/api/notes/' + id + '/links/' + toId, { method: 'DELETE', headers: {'X-CSRF-Token': CSRF} });
+  openNote(id);
+}
+
+async function loadHistory(id) {
+  const r = await fetch('/ui/api/notes/' + id + '/history');
+  const j = await r.json();
+  document.getElementById('history_box').innerHTML = (j.history || []).map(h =>
+    `<div style="font-size:12px;border-top:1px solid #ccc;padding:4px 0"><b>${esc(h.saved_at)}</b>: ${esc(h.snippet)}</div>`
+  ).join('') || '<small>No history</small>';
 }
 
 async function copyChatGPT(id) {

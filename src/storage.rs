@@ -459,7 +459,13 @@ impl Storage {
         conn.execute_batch(
             "DROP INDEX IF EXISTS idx_notes_active_title;
              CREATE UNIQUE INDEX IF NOT EXISTS idx_notes_active_title
-                 ON notes(user_id, title) WHERE archived = 0 AND status != 'deprecated';",
+                 ON notes(user_id, title) WHERE archived = 0 AND status != 'deprecated';
+             CREATE INDEX IF NOT EXISTS idx_notes_user_arch_upd
+                 ON notes(user_id, archived, updated_at DESC);
+             CREATE INDEX IF NOT EXISTS idx_note_history_note_saved
+                 ON note_history(note_id, saved_at DESC);
+             CREATE INDEX IF NOT EXISTS idx_note_links_to
+                 ON note_links(to_note_id);",
         )
         .map_err(|e| format!("create active title index: {e}"))
     }
@@ -1669,5 +1675,114 @@ impl Storage {
             .map_err(|e| format!("query get_note_links: {e}"))?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("collect get_note_links: {e}"))
+    }
+
+    pub fn remove_note_link(&self, from_note_id: i64, to_note_id: i64) -> Result<bool, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "db lock poisoned".to_string())?;
+        let changed = conn
+            .execute(
+                "DELETE FROM note_links WHERE from_note_id = ?1 AND to_note_id = ?2",
+                params![from_note_id, to_note_id],
+            )
+            .map_err(|e| format!("remove_note_link: {e}"))?;
+        Ok(changed > 0)
+    }
+
+    pub fn get_note_history(
+        &self,
+        note_id: i64,
+        limit: usize,
+    ) -> Result<Vec<(i64, String, String, String)>, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "db lock poisoned".to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, title, saved_at, markdown
+                 FROM note_history
+                 WHERE note_id = ?1
+                 ORDER BY id DESC
+                 LIMIT ?2",
+            )
+            .map_err(|e| format!("prepare get_note_history: {e}"))?;
+        let rows = stmt
+            .query_map(params![note_id, limit as i64], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .map_err(|e| format!("query get_note_history: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("collect get_note_history: {e}"))
+    }
+
+    pub fn get_note_aliases(&self, user_id: &str, term: &str) -> Result<Vec<String>, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "db lock poisoned".to_string())?;
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT aliases FROM lookup_words WHERE user_id = ?1 AND lower(term) = lower(?2) LIMIT 1",
+                params![user_id, term],
+                |r| r.get(0),
+            )
+            .ok();
+        Ok(raw
+            .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+            .unwrap_or_default())
+    }
+
+    pub fn list_notes_paginated(
+        &self,
+        archived: bool,
+        offset: usize,
+        limit: usize,
+    ) -> Result<(Vec<NoteSummary>, usize), String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "db lock poisoned".to_string())?;
+        let cond = if archived {
+            "archived = 1 OR lower(work_status) = 'archived'"
+        } else {
+            "archived = 0 AND lower(work_status) != 'archived'"
+        };
+        let total: i64 = conn
+            .query_row(
+                &format!("SELECT COUNT(*) FROM notes WHERE {cond}"),
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("count notes: {e}"))?;
+        let sql = format!(
+            "SELECT id, title, note_type, tags, updated_at
+             FROM notes
+             WHERE {cond}
+             ORDER BY updated_at DESC, id DESC
+             LIMIT ?1 OFFSET ?2"
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| format!("prepare list_notes_paginated: {e}"))?;
+        let rows = stmt
+            .query_map(params![limit as i64, offset as i64], |r| {
+                let tags_json: String = r.get(3)?;
+                let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+                Ok(NoteSummary {
+                    id: r.get(0)?,
+                    title: r.get(1)?,
+                    note_type: r.get(2)?,
+                    tags,
+                    updated_at: r.get(4)?,
+                })
+            })
+            .map_err(|e| format!("query list_notes_paginated: {e}"))?;
+        let notes = rows
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("collect list_notes_paginated: {e}"))?;
+        Ok((notes, total.max(0) as usize))
     }
 }
