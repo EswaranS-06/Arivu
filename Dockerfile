@@ -14,6 +14,9 @@ FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
+    tesseract-ocr \
+    poppler-utils \
+    unzip \
     && rm -rf /var/lib/apt/lists/*
 
 RUN groupadd -r arivu && useradd -r -g arivu -d /app -s /sbin/nologin arivu
