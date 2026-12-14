@@ -159,3 +159,68 @@ pub fn write_passphrase_interactive(
     eprintln!("Web UI passphrase hash saved to {}", path.display());
     Ok(())
 }
+
+pub fn generate_totp_secret_base32() -> String {
+    use totp_rs::Secret;
+    Secret::generate_secret().to_encoded().to_string()
+}
+
+pub fn build_totp(secret_base32: &str, account: &str) -> Result<totp_rs::TOTP, String> {
+    use totp_rs::{Algorithm, Secret, TOTP};
+    let secret_bytes = Secret::Encoded(secret_base32.trim().to_string())
+        .to_bytes()
+        .map_err(|e| format!("Invalid TOTP secret: {e}"))?;
+    TOTP::new(
+        Algorithm::SHA1,
+        6,
+        1,
+        30,
+        secret_bytes,
+        Some("Arivu".to_string()),
+        account.to_string(),
+    )
+    .map_err(|e| format!("TOTP init error: {e}"))
+}
+
+pub fn verify_totp_code(secret_base32: &str, code: &str) -> bool {
+    let trimmed = code.trim();
+    if trimmed.len() != 6 || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let Ok(totp) = build_totp(secret_base32, "arivu") else {
+        return false;
+    };
+    totp.check_current(trimmed).unwrap_or(false)
+}
+
+pub fn totp_qr_base64(secret_base32: &str, account: &str) -> Result<String, String> {
+    let totp = build_totp(secret_base32, account)?;
+    totp.get_qr_base64()
+        .map_err(|e| format!("TOTP QR error: {e}"))
+}
+
+pub fn write_totp_secret(path: &Path, secret_base32: &str) -> Result<(), String> {
+    write_hash_file(path, secret_base32.trim())
+}
+
+pub fn load_totp_secret(path: &Path) -> Result<String, String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("failed to read TOTP secret {}: {e}", path.display()))?;
+    let trimmed = raw.trim().to_string();
+    if trimmed.is_empty() {
+        return Err(format!("TOTP secret file {} is empty", path.display()));
+    }
+    Ok(trimmed)
+}
+
+pub fn reset_web_auth(passphrase_path: &Path, totp_path: &Path) -> Result<(), String> {
+    for path in [passphrase_path, totp_path] {
+        if path.exists() {
+            std::fs::remove_file(path)
+                .map_err(|e| format!("failed to remove {}: {e}", path.display()))?;
+            eprintln!("Removed {}", path.display());
+        }
+    }
+    eprintln!("Web UI auth reset. Restart the server to generate a new one-time setup code.");
+    Ok(())
+}

@@ -1,4 +1,7 @@
-use crate::auth::verify_passphrase_argon2;
+use crate::auth::{
+    generate_totp_secret_base32, hash_passphrase_argon2, load_totp_secret, totp_qr_base64,
+    verify_passphrase_argon2, verify_totp_code, write_hash_file, write_totp_secret,
+};
 use crate::config::AppConfig;
 use crate::http::RateLimiter;
 use crate::models::ModelEngine;
@@ -21,6 +24,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const SESSION_COOKIE_NAME: &str = "arivu_session";
+const PREAUTH_CSRF_COOKIE: &str = "arivu_preauth_csrf";
 const SESSION_TTL: Duration = Duration::from_secs(24 * 3600);
 const STAGING_TTL: Duration = Duration::from_secs(30 * 60);
 const LOGIN_FAIL_PER_MIN: u32 = 5;
@@ -56,6 +60,9 @@ pub struct WebUiState {
     pub qdrant: Option<Arc<QdrantStore>>,
     sessions: Mutex<HashMap<String, SessionData>>,
     login_fail_limiter: RateLimiter,
+    totp_fail_limiter: RateLimiter,
+    setup_code: Mutex<Option<String>>,
+    pending_totp_secret: Mutex<Option<String>>,
     staging: Mutex<HashMap<String, StagedImport>>,
 }
 
@@ -66,6 +73,18 @@ impl WebUiState {
         config: Arc<AppConfig>,
         qdrant: Option<Arc<QdrantStore>>,
     ) -> Self {
+        let passphrase_path = config.passphrase_hash_path();
+        let totp_path = passphrase_path.with_file_name("totp.secret");
+        let setup_code = if !passphrase_path.exists() || !totp_path.exists() {
+            let code = random_hex_8();
+            eprintln!("============================================================");
+            eprintln!("WEB UI SETUP CODE (one-time, expires after setup): {code}");
+            eprintln!("Open /ui/setup in your browser to configure TOTP & passphrase.");
+            eprintln!("============================================================");
+            Some(code)
+        } else {
+            None
+        };
         Self {
             storage,
             models,
@@ -73,6 +92,9 @@ impl WebUiState {
             qdrant,
             sessions: Mutex::new(HashMap::new()),
             login_fail_limiter: RateLimiter::new_with_burst(LOGIN_FAIL_PER_MIN, LOGIN_FAIL_PER_MIN),
+            totp_fail_limiter: RateLimiter::new_with_burst(LOGIN_FAIL_PER_MIN, LOGIN_FAIL_PER_MIN),
+            setup_code: Mutex::new(setup_code),
+            pending_totp_secret: Mutex::new(None),
             staging: Mutex::new(HashMap::new()),
         }
     }
@@ -102,7 +124,9 @@ pub fn ui_router(state: Arc<WebUiState>) -> Router {
     Router::new()
         .route("/ui", get(ui_index))
         .route("/ui/", get(ui_index))
+        .route("/ui/setup", get(ui_setup_page).post(ui_setup_post))
         .route("/ui/login", get(ui_login_page).post(ui_login_post))
+        .route("/ui/forgot", get(ui_forgot_page).post(ui_forgot_post))
         .route("/ui/logout", post(ui_logout_post))
         .route("/ui/api/me", get(api_me))
         .route("/ui/api/notes", get(api_list_notes))
@@ -117,6 +141,18 @@ pub fn ui_router(state: Arc<WebUiState>) -> Router {
         .route("/ui/api/import/confirm", post(api_import_confirm))
         .route("/ui/api/import/cancel", post(api_import_cancel))
         .with_state(state)
+}
+
+fn random_hex_8() -> String {
+    let mut bytes = [0u8; 4];
+    rand::rng().fill_bytes(&mut bytes);
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(8);
+    for b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0xf) as usize] as char);
+    }
+    out
 }
 
 fn random_hex_32() -> String {
@@ -158,6 +194,24 @@ fn verify_csrf(session: &SessionData, headers: &HeaderMap) -> bool {
     !provided.is_empty() && provided == session.csrf_token
 }
 
+fn verify_preauth_csrf(headers: &HeaderMap) -> bool {
+    let Some(cookie_val) = extract_cookie(headers, PREAUTH_CSRF_COOKIE) else {
+        return false;
+    };
+    let provided = headers
+        .get("x-csrf-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    !cookie_val.is_empty() && provided == cookie_val
+}
+
+fn preauth_csrf_html_response(html: String) -> Response {
+    let token = random_hex_32();
+    let cookie = format!("{PREAUTH_CSRF_COOKIE}={token}; SameSite=Lax; Path=/ui");
+    let body = html.replace("__PREAUTH_CSRF__", &token);
+    (StatusCode::OK, [(header::SET_COOKIE, cookie)], Html(body)).into_response()
+}
+
 fn client_ip_from(headers: &HeaderMap, trust_proxy: bool) -> String {
     if trust_proxy {
         headers
@@ -173,18 +227,292 @@ fn client_ip_from(headers: &HeaderMap, trust_proxy: bool) -> String {
     }
 }
 
+fn is_setup_open(state: &WebUiState) -> bool {
+    state
+        .setup_code
+        .lock()
+        .map(|g| g.is_some())
+        .unwrap_or(false)
+}
+
 async fn ui_index(State(state): State<Arc<WebUiState>>, headers: HeaderMap) -> Response {
+    if is_setup_open(&state) {
+        return Redirect::to("/ui/setup").into_response();
+    }
     if get_session(&state, &headers).is_none() {
         return Redirect::to("/ui/login").into_response();
     }
     Html(APP_HTML).into_response()
 }
 
+async fn ui_setup_page(State(state): State<Arc<WebUiState>>) -> Response {
+    if !is_setup_open(&state) {
+        return Redirect::to("/ui/login").into_response();
+    }
+    let secret = {
+        let mut guard = state.pending_totp_secret.lock().unwrap();
+        if let Some(s) = guard.as_ref() {
+            s.clone()
+        } else {
+            let s = generate_totp_secret_base32();
+            *guard = Some(s.clone());
+            s
+        }
+    };
+    let qr_b64 = totp_qr_base64(&secret, "arivu").unwrap_or_default();
+    let html = SETUP_HTML
+        .replace("__TOTP_QR_B64__", &qr_b64)
+        .replace("__TOTP_SECRET__", &secret);
+    preauth_csrf_html_response(html)
+}
+
+#[derive(Deserialize)]
+struct SetupReq {
+    setup_code: String,
+    totp_code: String,
+    passphrase: String,
+}
+
+async fn ui_setup_post(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Json(body): Json<SetupReq>,
+) -> Response {
+    if !verify_preauth_csrf(&headers) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Invalid CSRF token" })),
+        )
+            .into_response();
+    }
+    let ip = client_ip_from(&headers, state.config.trust_proxy);
+    let fail_key = format!("ui_setup_fail:{ip}");
+
+    let expected_code = {
+        let guard = state.setup_code.lock().unwrap();
+        match guard.as_ref() {
+            Some(c) => c.clone(),
+            None => {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({ "error": "Setup is already completed." })),
+                )
+                    .into_response();
+            }
+        }
+    };
+
+    if body.setup_code.trim() != expected_code {
+        if let Err(retry_after) = state.totp_fail_limiter.allow_with_retry(&fail_key) {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                [(header::RETRY_AFTER, retry_after.to_string())],
+                Json(serde_json::json!({
+                    "error": "Too many failed attempts. Please wait and try again.",
+                    "retry_after": retry_after
+                })),
+            )
+                .into_response();
+        }
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "Invalid one-time setup code" })),
+        )
+            .into_response();
+    }
+
+    let secret = {
+        let guard = state.pending_totp_secret.lock().unwrap();
+        match guard.as_ref() {
+            Some(s) => s.clone(),
+            None => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": "Reload /ui/setup to initialize TOTP" })),
+                )
+                    .into_response();
+            }
+        }
+    };
+
+    if !verify_totp_code(&secret, &body.totp_code) {
+        if let Err(retry_after) = state.totp_fail_limiter.allow_with_retry(&fail_key) {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                [(header::RETRY_AFTER, retry_after.to_string())],
+                Json(serde_json::json!({
+                    "error": "Too many failed TOTP attempts. Please wait and try again.",
+                    "retry_after": retry_after
+                })),
+            )
+                .into_response();
+        }
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "Invalid 6-digit TOTP code" })),
+        )
+            .into_response();
+    }
+
+    if body.passphrase.len() < 6 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Passphrase must be at least 6 characters" })),
+        )
+            .into_response();
+    }
+
+    let phc = match hash_passphrase_argon2(&body.passphrase) {
+        Ok(h) => h,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e })),
+            )
+                .into_response();
+        }
+    };
+
+    let passphrase_path = state.config.passphrase_hash_path();
+    let totp_path = passphrase_path.with_file_name("totp.secret");
+    if let Err(e) = write_hash_file(&passphrase_path, &phc) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response();
+    }
+    if let Err(e) = write_totp_secret(&totp_path, &secret) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response();
+    }
+
+    // Close setup for good
+    *state.setup_code.lock().unwrap() = None;
+    *state.pending_totp_secret.lock().unwrap() = None;
+
+    let sid = random_hex_32();
+    let csrf = random_hex_32();
+    if let Ok(mut map) = state.sessions.lock() {
+        map.insert(
+            sid.clone(),
+            SessionData {
+                csrf_token: csrf.clone(),
+                expires_at: Instant::now() + SESSION_TTL,
+            },
+        );
+    }
+    let cookie =
+        format!("{SESSION_COOKIE_NAME}={sid}; HttpOnly; SameSite=Lax; Path=/ui; Max-Age=86400");
+    (
+        StatusCode::OK,
+        [(header::SET_COOKIE, cookie)],
+        Json(serde_json::json!({ "ok": true, "csrf_token": csrf })),
+    )
+        .into_response()
+}
+
 async fn ui_login_page(State(state): State<Arc<WebUiState>>, headers: HeaderMap) -> Response {
+    if is_setup_open(&state) {
+        return Redirect::to("/ui/setup").into_response();
+    }
     if get_session(&state, &headers).is_some() {
         return Redirect::to("/ui").into_response();
     }
-    Html(LOGIN_HTML).into_response()
+    preauth_csrf_html_response(LOGIN_HTML.to_string())
+}
+
+async fn ui_forgot_page(State(state): State<Arc<WebUiState>>) -> Response {
+    if is_setup_open(&state) {
+        return Redirect::to("/ui/setup").into_response();
+    }
+    preauth_csrf_html_response(FORGOT_HTML.to_string())
+}
+
+#[derive(Deserialize)]
+struct ForgotReq {
+    totp_code: String,
+    new_passphrase: String,
+}
+
+async fn ui_forgot_post(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Json(body): Json<ForgotReq>,
+) -> Response {
+    if !verify_preauth_csrf(&headers) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Invalid CSRF token" })),
+        )
+            .into_response();
+    }
+    let ip = client_ip_from(&headers, state.config.trust_proxy);
+    let fail_key = format!("ui_forgot_fail:{ip}");
+    let totp_path = state
+        .config
+        .passphrase_hash_path()
+        .with_file_name("totp.secret");
+    let secret = match load_totp_secret(&totp_path) {
+        Ok(s) => s,
+        Err(_) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({ "error": "TOTP is not configured." })),
+            )
+                .into_response();
+        }
+    };
+    if !verify_totp_code(&secret, &body.totp_code) {
+        if let Err(retry_after) = state.totp_fail_limiter.allow_with_retry(&fail_key) {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                [(header::RETRY_AFTER, retry_after.to_string())],
+                Json(serde_json::json!({
+                    "error": "Too many failed TOTP attempts. Please wait and try again.",
+                    "retry_after": retry_after
+                })),
+            )
+                .into_response();
+        }
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "Invalid 6-digit TOTP code" })),
+        )
+            .into_response();
+    }
+    if body.new_passphrase.len() < 6 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "New passphrase must be at least 6 characters" })),
+        )
+            .into_response();
+    }
+    let phc = match hash_passphrase_argon2(&body.new_passphrase) {
+        Ok(h) => h,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e })),
+            )
+                .into_response();
+        }
+    };
+    if let Err(e) = write_hash_file(&state.config.passphrase_hash_path(), &phc) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response();
+    }
+    // Invalidate all old sessions
+    if let Ok(mut map) = state.sessions.lock() {
+        map.clear();
+    }
+    (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
 }
 
 #[derive(Deserialize)]
@@ -197,6 +525,13 @@ async fn ui_login_post(
     headers: HeaderMap,
     Json(body): Json<LoginReq>,
 ) -> Response {
+    if !verify_preauth_csrf(&headers) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Invalid CSRF token" })),
+        )
+            .into_response();
+    }
     let ip = client_ip_from(&headers, state.config.trust_proxy);
     let fail_key = format!("ui_login_fail:{ip}");
 
@@ -245,7 +580,8 @@ async fn ui_login_post(
         );
     }
 
-    let cookie = format!("{SESSION_COOKIE_NAME}={sid}; HttpOnly; SameSite=Lax; Path=/ui");
+    let cookie =
+        format!("{SESSION_COOKIE_NAME}={sid}; HttpOnly; SameSite=Lax; Path=/ui; Max-Age=86400");
     (
         StatusCode::OK,
         [(header::SET_COOKIE, cookie)],
@@ -897,30 +1233,49 @@ fn classify_against_storage(
 
 const LOGIN_HTML: &str = r#"<!doctype html>
 <html lang="en">
-<head><meta charset="utf-8"><title>Arivu Web UI - Sign In</title>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Arivu — Sign In</title>
 <style>
-body{font-family:system-ui,sans-serif;max-width:420px;margin:80px auto;padding:0 16px;background:#0f172a;color:#e2e8f0}
-.card{background:#1e293b;padding:24px;border-radius:12px;border:1px solid #334155}
-input,button{width:100%;padding:10px;margin-top:10px;border-radius:8px;border:1px solid #475569;box-sizing:border-box}
-input{background:#0f172a;color:#f8fafc}
-button{background:#3b82f6;color:#fff;border:none;font-weight:600;cursor:pointer}
-.err{color:#f87171;margin-top:10px;font-size:14px}
+:root{--bg:#f4f1ea;--surface:#ffffff;--ink:#111111;--muted:#52525b;--accent:#ff5a36;--accent-ink:#111111;--warn:#ffd43b;--err:#dc2626;--border:3px solid #111111;--shadow:5px 5px 0 #111111;--font-sans:ui-sans-serif,system-ui,-apple-system,sans-serif}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;overflow-x:clip;background:var(--bg);color:var(--ink);font-family:var(--font-sans);line-height:1.45}
+.wrap{max-width:440px;margin:56px auto;padding:0 16px}
+.card{background:var(--surface);border:var(--border);box-shadow:var(--shadow);padding:24px}
+.brand{display:inline-block;background:var(--warn);border:var(--border);padding:4px 10px;font-weight:800;font-size:13px;margin-bottom:14px}
+h1{margin:0 0 6px;font-size:26px;font-weight:900}
+p.sub{margin:0 0 18px;color:var(--muted);font-size:14px}
+label{display:block;font-weight:700;font-size:13px;margin:12px 0 6px}
+input{width:100%;padding:11px 12px;border:var(--border);background:var(--surface);color:var(--ink);font-size:15px}
+input:focus-visible,button:focus-visible,a:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+button{width:100%;margin-top:16px;padding:12px 16px;border:var(--border);background:var(--accent);color:var(--accent-ink);font-weight:800;font-size:15px;cursor:pointer;box-shadow:3px 3px 0 #111111}
+.links{margin-top:16px;font-size:13px;font-weight:700}
+.links a{color:var(--ink);text-decoration:underline;text-decoration-thickness:2px}
+.err{color:var(--err);margin-top:12px;font-size:13px;font-weight:700;min-height:18px}
+@media (max-width:480px){.wrap{margin:24px auto}.card{padding:18px}}
 </style></head>
 <body>
+<main class="wrap">
 <div class="card">
-<h2>Arivu Web UI</h2>
-<form id="f">
-<input id="p" type="password" placeholder="Enter passphrase" required autofocus />
-<button type="submit">Sign In</button>
-<div id="err" class="err"></div>
-</form>
+  <span class="brand">ARIVU</span>
+  <h1>Sign in</h1>
+  <p class="sub">Enter your Web UI passphrase for a 24-hour session.</p>
+  <form id="f">
+    <label for="p">Passphrase</label>
+    <input id="p" type="password" placeholder="Enter passphrase" required autofocus />
+    <button type="submit">Sign In</button>
+    <div id="err" class="err" role="alert"></div>
+  </form>
+  <div class="links"><a href="/ui/forgot">Forgot passphrase? Reset with TOTP</a></div>
 </div>
+</main>
 <script>
+const CSRF = '__PREAUTH_CSRF__';
 document.getElementById('f').onsubmit = async (e) => {
   e.preventDefault();
+  document.getElementById('err').textContent = '';
   const r = await fetch('/ui/login', {
     method: 'POST',
-    headers: {'Content-Type': 'application/json'},
+    headers: {'Content-Type': 'application/json', 'X-CSRF-Token': CSRF},
     body: JSON.stringify({passphrase: document.getElementById('p').value})
   });
   if (r.ok) { location.href = '/ui'; return; }
@@ -930,19 +1285,171 @@ document.getElementById('f').onsubmit = async (e) => {
 </script>
 </body></html>"#;
 
+const SETUP_HTML: &str = r#"<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Arivu — First-Time Setup</title>
+<style>
+:root{--bg:#f4f1ea;--surface:#ffffff;--ink:#111111;--muted:#52525b;--accent:#ff5a36;--accent-ink:#111111;--warn:#ffd43b;--err:#dc2626;--border:3px solid #111111;--shadow:5px 5px 0 #111111;--font-sans:ui-sans-serif,system-ui,-apple-system,sans-serif;--font-mono:ui-monospace,SFMono-Regular,Menlo,monospace}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;overflow-x:clip;background:var(--bg);color:var(--ink);font-family:var(--font-sans);line-height:1.45}
+.wrap{max-width:480px;margin:36px auto;padding:0 16px}
+.card{background:var(--surface);border:var(--border);box-shadow:var(--shadow);padding:24px}
+.brand{display:inline-block;background:var(--warn);border:var(--border);padding:4px 10px;font-weight:800;font-size:13px;margin-bottom:14px}
+h1{margin:0 0 6px;font-size:26px;font-weight:900}
+p.sub{margin:0 0 16px;color:var(--muted);font-size:14px}
+label{display:block;font-weight:700;font-size:13px;margin:14px 0 6px}
+input{width:100%;padding:11px 12px;border:var(--border);background:var(--surface);color:var(--ink);font-size:15px}
+input:focus-visible,button:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+button{width:100%;margin-top:18px;padding:12px 16px;border:var(--border);background:var(--accent);color:var(--accent-ink);font-weight:800;font-size:15px;cursor:pointer;box-shadow:3px 3px 0 #111111}
+.qr-box{border:var(--border);background:#fff;padding:10px;display:inline-block;margin:8px 0}
+.qr-box img{display:block;width:176px;height:176px}
+.secret{font-family:var(--font-mono);font-size:12px;background:var(--bg);border:2px solid #111;padding:8px;word-break:break-all;margin-top:6px}
+.err{color:var(--err);margin-top:12px;font-size:13px;font-weight:700;min-height:18px}
+@media (max-width:480px){.wrap{margin:20px auto}.card{padding:18px}}
+</style></head>
+<body>
+<main class="wrap">
+<div class="card">
+  <span class="brand">ARIVU SETUP</span>
+  <h1>Secure your Web UI</h1>
+  <p class="sub">Enter the one-time setup code from your server terminal, scan the TOTP QR code, and choose a passphrase. This page closes permanently once completed.</p>
+  <div class="qr-box"><img src="data:image/png;base64,__TOTP_QR_B64__" alt="TOTP QR Code" /></div>
+  <div class="secret">Manual secret: __TOTP_SECRET__</div>
+  <form id="f">
+    <label for="sc">One-Time Setup Code</label>
+    <input id="sc" type="text" placeholder="8-character code from terminal" required autofocus />
+    <label for="tc">6-Digit TOTP Code</label>
+    <input id="tc" type="text" inputmode="numeric" pattern="[0-9]{6}" placeholder="123456" required />
+    <label for="pw">New Passphrase (min 6 chars)</label>
+    <input id="pw" type="password" minlength="6" placeholder="Choose a strong passphrase" required />
+    <button type="submit">Complete Setup</button>
+    <div id="err" class="err" role="alert"></div>
+  </form>
+</div>
+</main>
+<script>
+const CSRF = '__PREAUTH_CSRF__';
+document.getElementById('f').onsubmit = async (e) => {
+  e.preventDefault();
+  document.getElementById('err').textContent = '';
+  const r = await fetch('/ui/setup', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json', 'X-CSRF-Token': CSRF},
+    body: JSON.stringify({
+      setup_code: document.getElementById('sc').value.trim(),
+      totp_code: document.getElementById('tc').value.trim(),
+      passphrase: document.getElementById('pw').value
+    })
+  });
+  if (r.ok) { location.href = '/ui'; return; }
+  const j = await r.json().catch(() => ({}));
+  document.getElementById('err').textContent = j.error || 'Setup failed';
+};
+</script>
+</body></html>"#;
+
+const FORGOT_HTML: &str = r#"<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Arivu — Reset Passphrase</title>
+<style>
+:root{--bg:#f4f1ea;--surface:#ffffff;--ink:#111111;--muted:#52525b;--accent:#ff5a36;--accent-ink:#111111;--warn:#ffd43b;--err:#dc2626;--ok:#15803d;--border:3px solid #111111;--shadow:5px 5px 0 #111111;--font-sans:ui-sans-serif,system-ui,-apple-system,sans-serif}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;overflow-x:clip;background:var(--bg);color:var(--ink);font-family:var(--font-sans);line-height:1.45}
+.wrap{max-width:440px;margin:56px auto;padding:0 16px}
+.card{background:var(--surface);border:var(--border);box-shadow:var(--shadow);padding:24px}
+.brand{display:inline-block;background:var(--warn);border:var(--border);padding:4px 10px;font-weight:800;font-size:13px;margin-bottom:14px}
+h1{margin:0 0 6px;font-size:26px;font-weight:900}
+p.sub{margin:0 0 18px;color:var(--muted);font-size:14px}
+label{display:block;font-weight:700;font-size:13px;margin:12px 0 6px}
+input{width:100%;padding:11px 12px;border:var(--border);background:var(--surface);color:var(--ink);font-size:15px}
+input:focus-visible,button:focus-visible,a:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+button{width:100%;margin-top:16px;padding:12px 16px;border:var(--border);background:var(--accent);color:var(--accent-ink);font-weight:800;font-size:15px;cursor:pointer;box-shadow:3px 3px 0 #111111}
+.links{margin-top:16px;font-size:13px;font-weight:700}
+.links a{color:var(--ink);text-decoration:underline;text-decoration-thickness:2px}
+.err{color:var(--err);margin-top:12px;font-size:13px;font-weight:700;min-height:18px}
+.ok{color:var(--ok);margin-top:12px;font-size:13px;font-weight:700}
+@media (max-width:480px){.wrap{margin:24px auto}.card{padding:18px}}
+</style></head>
+<body>
+<main class="wrap">
+<div class="card">
+  <span class="brand">ARIVU</span>
+  <h1>Reset passphrase</h1>
+  <p class="sub">Verify your 6-digit TOTP code to set a new passphrase. All existing sessions will be signed out.</p>
+  <form id="f">
+    <label for="tc">6-Digit TOTP Code</label>
+    <input id="tc" type="text" inputmode="numeric" pattern="[0-9]{6}" placeholder="123456" required autofocus />
+    <label for="pw">New Passphrase (min 6 chars)</label>
+    <input id="pw" type="password" minlength="6" placeholder="Enter new passphrase" required />
+    <button type="submit">Reset Passphrase</button>
+    <div id="err" class="err" role="alert"></div>
+    <div id="ok" class="ok"></div>
+  </form>
+  <div class="links"><a href="/ui/login">Back to Sign In</a></div>
+</div>
+</main>
+<script>
+const CSRF = '__PREAUTH_CSRF__';
+document.getElementById('f').onsubmit = async (e) => {
+  e.preventDefault();
+  document.getElementById('err').textContent = '';
+  document.getElementById('ok').textContent = '';
+  const r = await fetch('/ui/forgot', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json', 'X-CSRF-Token': CSRF},
+    body: JSON.stringify({
+      totp_code: document.getElementById('tc').value.trim(),
+      new_passphrase: document.getElementById('pw').value
+    })
+  });
+  if (r.ok) {
+    document.getElementById('ok').textContent = 'Passphrase updated. Redirecting to sign in...';
+    setTimeout(() => { location.href = '/ui/login'; }, 900);
+    return;
+  }
+  const j = await r.json().catch(() => ({}));
+  document.getElementById('err').textContent = j.error || 'Reset failed';
+};
+</script>
+</body></html>"#;
+
 const APP_HTML: &str = r#"<!doctype html>
 <html lang="en">
-<head><meta charset="utf-8"><title>Arivu Web UI</title>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Arivu Knowledge Base</title>
 <style>
-body{font-family:system-ui,sans-serif;max-width:1040px;margin:24px auto;padding:0 16px;background:#0f172a;color:#e2e8f0}
-header{display:flex;justify-content:space-between;align-items:center;margin-bottom:20px}
-.row{display:flex;gap:12px;flex-wrap:wrap;align-items:center}
-.card{background:#1e293b;padding:16px;border-radius:10px;border:1px solid #334155;margin-bottom:16px}
-input,textarea,select,button{padding:8px 12px;border-radius:6px;border:1px solid #475569;background:#0f172a;color:#f8fafc}
-button{background:#3b82f6;border:none;cursor:pointer;font-weight:600}
-button.sec{background:#334155}
-.note{padding:10px;border-bottom:1px solid #334155;cursor:pointer}
-.note:hover{background:#273549}
+:root{
+  --bg:#f4f1ea;
+  --surface:#ffffff;
+  --ink:#111111;
+  --muted:#52525b;
+  --accent:#ff5a36;
+  --warn:#ffd43b;
+  --border:3px solid #111111;
+  --shadow:4px 4px 0 #111111;
+  --font-sans:ui-sans-serif,system-ui,-apple-system,sans-serif;
+}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;overflow-x:clip;background:var(--bg);color:var(--ink);font-family:var(--font-sans);line-height:1.45}
+body{max-width:1040px;margin:24px auto;padding:0 16px}
+header{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:20px;padding-bottom:14px;border-bottom:var(--border)}
+header h2{margin:0;font-size:24px;font-weight:900;background:var(--warn);border:var(--border);padding:6px 12px;box-shadow:3px 3px 0 #111111}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+.card{background:var(--surface);padding:18px;border:var(--border);box-shadow:var(--shadow);margin-bottom:18px}
+input,textarea,select,button{padding:10px 12px;border:var(--border);background:var(--surface);color:var(--ink);font-family:var(--font-sans);font-size:14px}
+input:focus-visible,textarea:focus-visible,select:focus-visible,button:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+button{background:var(--accent);color:#111111;cursor:pointer;font-weight:800;box-shadow:3px 3px 0 #111111}
+button.sec{background:var(--surface);color:var(--ink)}
+.note{padding:12px;border-bottom:2px solid #111111;cursor:pointer}
+.note:last-child{border-bottom:none}
+.note:hover{background:var(--warn)}
+@media (max-width:640px){
+  body{margin:14px auto}
+  header h2{font-size:20px}
+  .row{width:100%}
+  .row button,.row input,.row select{flex:1 1 auto}
+}
 </style></head>
 <body>
 <header>

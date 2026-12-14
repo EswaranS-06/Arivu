@@ -1,5 +1,7 @@
 use second_brain::{
-    auth::{load_stored_hash, write_new_token_interactive, write_passphrase_interactive},
+    auth::{
+        load_stored_hash, reset_web_auth, write_new_token_interactive, write_passphrase_interactive,
+    },
     config::AppConfig,
     http::build_router_with_qdrant,
     models::ModelEngine,
@@ -42,6 +44,15 @@ async fn main() {
             }
             return;
         }
+        Some("reset-auth") => {
+            let passphrase_path = config.passphrase_hash_path();
+            let totp_path = passphrase_path.with_file_name("totp.secret");
+            if let Err(e) = reset_web_auth(&passphrase_path, &totp_path) {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+            return;
+        }
         Some("reindex") => {
             if let Err(e) = run_reindex(&config).await {
                 eprintln!("Reindex error: {e}");
@@ -59,7 +70,7 @@ async fn main() {
         Some("serve") | None => {}
         Some(other) => {
             eprintln!(
-                "Unknown command '{other}'. Use: serve | init-token | rotate-token | reindex | import"
+                "Unknown command '{other}'. Use: serve | init-token | rotate-token | init-passphrase | reset-auth | reindex | import"
             );
             std::process::exit(1);
         }
