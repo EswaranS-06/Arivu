@@ -1,0 +1,183 @@
+/// Read calls the website needs. Each one is bounded: no call selects many whole
+/// texts, and every list has a limit.
+namespace core
+
+/// How much of a text `recent` returns, in bytes.
+const HEAD_BYTES: i64 = 1600
+/// A change lists at most this many of its memories; `count` says how many there are.
+pub const CHANGE_MEMORIES: u64 = 5
+pub const MAX_GRAPH_NODES: u64 = 50000
+pub const MAX_GRAPH_EDGES: u64 = 200000
+
+/// The latest change to a memory: who made it, and its number for `undo`.
+pub struct LastChange { pub actor: Actor, pub change: i64 }
+
+/// A live memory in a list, with the start of its text.
+pub struct Recent { pub id: i64, pub title: str, pub version: i64, pub updated: i64, pub head: str }
+
+/// Live memories and the links between them, as `(from, to)`.
+pub struct Graph { pub nodes: Vec<LinkTo>, pub edges: Vec<(i64, i64)> }
+
+pub struct ChangeRow {
+    pub id: i64,
+    pub kind: Kind,
+    pub actor: Actor,
+    pub time: i64,
+    pub undoes: Option<i64>,
+    /// `undo` would not be refused because of a purge or a later change.
+    pub can_undo: bool,
+    pub memories: Vec<LinkTo>,
+    pub count: u64,
+}
+
+pub fn Store.last_change(mut s: Store, id: i64) -> LastChange
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    s.heal()?
+    let rows = query(
+        mut s.db,
+        "SELECT v.actor_id, v.actor_name, v.change FROM memory m JOIN version v ON v.memory = m.id AND v.number = m.version WHERE m.id = ?",
+        [int(id)],
+    )?
+    if rows.is_empty() { fail Error.NotFound { id } }
+    LastChange { actor: actor_of(rows, 0, 0)?, change: col_int(rows, 0, 2)? }
+}
+
+/// Live titles that start with `typed`, then titles that contain it, ignoring case.
+pub fn Store.titles(mut s: Store, typed: str, limit: u64) -> Vec<LinkTo>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    s.heal()?
+    let fold = fold_title(trim_space(typed))
+    let most = std.num.clamp(limit, 1u64, MAX_PAGE).to_i64()
+    link_targets(
+        mut s.db,
+        "SELECT id, title FROM memory WHERE trashed IS NULL AND instr(fold, ?) > 0 ORDER BY instr(fold, ?) > 1, fold LIMIT ?",
+        [txt(fold), txt(fold), int(most)],
+    )?
+}
+
+/// The longest start of `bytes` that is text: the cut may fall inside a character.
+fn text_start(bytes: [u8]) -> str fails { Error } {
+    let end = bytes.len()
+    for _ in 0..4 {
+        match (try std.text.from_utf8_slice(bytes[0..end])) {
+            .Ok(text) => return text
+            .Err(_) => if end > 0 { end -= 1 }
+        }
+    }
+    fail Error.Corrupt
+}
+
+/// The column as bytes: `substr` on text would stop at a NUL.
+fn col_head(rows: bsqlite.RowSet, row: u64, column: u64) -> str fails { Error } {
+    let .Some(cell) = rows.cell(row, column) else { fail Error.Corrupt }
+    if cell.is_null() { return "" }
+    let .Some(bytes) = cell.as_blob() else { fail Error.Corrupt }
+    text_start(bytes)?
+}
+
+/// Live memories, most recently changed first, with the start of each text.
+pub fn Store.recent(mut s: Store, page: Page) -> Vec<Recent>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    s.heal()?
+    let (limit, offset) = page_params(page)
+    let rows = query(
+        mut s.db,
+        "SELECT id, title, version, updated, substr(CAST(text AS BLOB), 1, ?) FROM memory WHERE trashed IS NULL ORDER BY updated DESC, id DESC LIMIT ? OFFSET ?",
+        [int(HEAD_BYTES), int(limit), int(offset)],
+    )?
+    let out: Vec<Recent> = []
+    for r in 0..rows.len() {
+        out.push(Recent {
+            id: col_int(rows, r, 0)?,
+            title: col_str(rows, r, 1)?,
+            version: col_int(rows, r, 2)?,
+            updated: col_int(rows, r, 3)?,
+            head: col_head(rows, r, 4)?,
+        })
+    }
+    out
+}
+
+/// One query for the titles and one for the links.
+pub fn Store.graph(mut s: Store) -> Graph
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    s.heal()?
+    in_transaction(mut s.db, "BEGIN") { mut db =>
+        let nodes = link_targets(
+            mut db,
+            "SELECT id, title FROM memory WHERE trashed IS NULL ORDER BY id LIMIT ?",
+            [int(MAX_GRAPH_NODES.to_i64())],
+        )?
+        // Only live memories have rows in `link`.
+        let rows = query(
+            mut db,
+            "SELECT l.source, m.id FROM link l JOIN memory m ON m.fold = l.fold AND m.trashed IS NULL WHERE m.id != l.source LIMIT ?",
+            [int(MAX_GRAPH_EDGES.to_i64())],
+        )?
+        let edges: Vec<(i64, i64)> = Vec.with_capacity(rows.len())
+        for r in 0..rows.len() { edges.push((col_int(rows, r, 0)?, col_int(rows, r, 1)?)) }
+        Graph { nodes, edges }
+    }?
+}
+
+/// How many memories are in Trash.
+pub fn Store.trash_total(mut s: Store) -> u64
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    s.heal()?
+    count_rows(mut s.db, "SELECT count(*) FROM memory WHERE trashed IS NOT NULL", [])?
+}
+
+/// Changes, newest first, each with a few of its memories.
+pub fn Store.change_rows(mut s: Store, page: Page) -> Vec<ChangeRow>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    s.heal()?
+    let (limit, offset) = page_params(page)
+    in_transaction(mut s.db, "BEGIN") { mut db =>
+        let rows = query(
+            mut db,
+            "SELECT id, kind, actor_id, actor_name, time, undoes, touched FROM change ORDER BY id DESC LIMIT ? OFFSET ?",
+            [int(limit), int(offset)],
+        )?
+        let out: Vec<ChangeRow> = []
+        for r in 0..rows.len() {
+            let id = col_int(rows, r, 0)?
+            let kind = kind_of(col_str(rows, r, 1)?)?
+            let count = col_int(rows, r, 6)?.to_u64()
+            let memories = link_targets(
+                mut db,
+                "SELECT memory, title FROM version WHERE change = ? ORDER BY memory LIMIT ?",
+                [int(id), int(CHANGE_MEMORIES.to_i64())],
+            )?
+            // The same test as `undo`: every memory is still as this change left it.
+            let unchanged = count_rows(
+                mut db,
+                "SELECT count(*) FROM version v JOIN memory m ON m.id = v.memory AND m.origin = v.origin WHERE v.change = ?",
+                [int(id)],
+            )?
+            let can_undo = !(kind is .Purge | .EmptyTrash) && unchanged == count
+            out.push(ChangeRow {
+                id,
+                kind,
+                actor: actor_of(rows, r, 2)?,
+                time: col_int(rows, r, 4)?,
+                undoes: col_opt_int(rows, r, 5)?,
+                can_undo,
+                memories,
+                count,
+            })
+        }
+        out
+    }?
+}

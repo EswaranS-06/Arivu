@@ -1,0 +1,111 @@
+/// Signing in and out.
+namespace web
+
+@derive(std.Json, Copy)
+struct SessionState { signed_in: bool, password_set: bool }
+
+@derive(std.Json, Copy)
+struct Done { ok: bool }
+
+fn done() -> http.Response { json(Done { ok: true }) }
+
+fn cookie_for(name: str, path: str, value: str, seconds: u64, https: bool) -> str {
+    let options = http.CookieOptions {
+        secure: https,
+        same_site: http.SameSite.Strict,
+        path: path.clone(),
+        max_age: .Some(seconds),
+    }
+    http.Cookie.format(name, value, options) ?? ""
+}
+
+fn cookie(value: str, seconds: u64, https: bool) -> str {
+    cookie_for(COOKIE, "/", value, seconds, https)
+}
+
+/// `ID.SIGNATURE`. The signature only says that this server gave the id out.
+fn browser_value(key: str, id: str) -> str {
+    let tag = std.crypto.hmac_sha256(std.bytes.of_str(key).view_of(), std.bytes.of_str(id).view_of())
+    "$id.${std.enc.base64_str(tag, std.enc.Base64.UrlNoPad)}"
+}
+
+/// The id of the known browser cookie, if its signature is right.
+fn known_browser(mut store: core.Store, req: http.Request) -> Option<str>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { core.Error }
+{
+    let .Some(header) = req.header("cookie") else { return .None }
+    let .Some(value) = http.Cookie.get(header, BROWSER_COOKIE) else { return .None }
+    let parts = value.split(".")
+    if parts.len() != 2 || parts[0].len() != BROWSER_ID_LEN { return .None }
+    let .Some(key) = store.browser_key()? else { return .None }
+    let right = browser_value(key, parts[0])
+    if !std.crypto.ct_eq(std.bytes.of_str(right).view_of(), std.bytes.of_str(value).view_of()) { return .None }
+    .Some(parts[0].clone())
+}
+
+/// `bytes` random bytes as URL-safe text.
+fn random_text(bytes: u64) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(bytes)?
+    std.enc.base64_str(raw.view_of(), std.enc.Base64.UrlNoPad)
+}
+
+fn session_state(mut store: core.Store, req: http.Request) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { core.Error }
+{
+    let password_set = store.password_record()?.is_some()
+    json(SessionState { signed_in: signed_in(mut store, req)?, password_set })
+}
+
+fn wrong_password(message: str) -> http.Response { refuse(401, "wrong_password", message) }
+
+fn Web.login(mut w: Web, mut store: core.Store, req: http.Request) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { core.Error, Bad }
+{
+    let doc = object_of(req, ["password"])?
+    let password = need_text(doc, "password")?
+    let browser = known_browser(mut store, req)?
+    let guard = w.guards.of(browser)
+    // Before hashing, so that guessing cannot keep the one thread busy.
+    if guard.wait(std.sys.Clock.now()) is .Some(seconds) {
+        let error = body_of("wait", "Too many tries. Wait $seconds seconds.")
+        return json_text(429, std.json.encode(WaitFailure { error, seconds })).with_added_header("Retry-After", "$seconds")
+    }
+    let .Some(record) = store.password_record()? else {
+        return wrong_password("No password is set yet. On the server, run: arivu password")
+    }
+    if !verify_password(password, record) {
+        guard.failed(std.sys.Clock.now())
+        w.guards.keep(browser, guard)
+        let known = browser.is_some()
+        std.sys.Stdio.eprintln("event=login_refused known_browser=$known failures=${guard.failures}")
+        return wrong_password("That password is not right.")
+    }
+    w.guards.keep(browser, Guard {})
+    try {
+        let token = random_text(32)?
+        if !store.session_add(auth.fingerprint(token), record)? { return wrong_password("The password has just changed. Try again.") }
+        let key = store.browser_key_keep(random_text(32)?)?
+        let id = match browser {
+            .Some(kept) => kept.clone()
+            .None => random_text(16)?
+        }
+        done()
+            .with_added_header("Set-Cookie", cookie(token, COOKIE_SECONDS, w.https))
+            .with_added_header("Set-Cookie", cookie_for(BROWSER_COOKIE, "/api/login", browser_value(key, id), COOKIE_SECONDS, w.https))
+    } catch {
+        std.os.Errno { .. } => refuse(500, "no_random", "Arivu could not sign you in. Try again.")
+        e => fail e
+    }
+}
+
+fn Web.logout(mut w: Web, mut store: core.Store, req: http.Request) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { core.Error, Bad }
+{
+    let _ = object_of(req, [])?
+    if token_of(req) is .Some(token) { store.session_remove(auth.fingerprint(token))? }
+    done().with_added_header("Set-Cookie", cookie("", 0, w.https))
+}

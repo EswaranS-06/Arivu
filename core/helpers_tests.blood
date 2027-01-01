@@ -91,7 +91,7 @@ fn same_as_before(now: [Snap], before: [Snap]) -> bool {
 }
 
 /// Checks what must hold after every operation, and names what does not.
-fn broken_invariant(mut s: Store) -> str needs { std.sys.Fs } fails { Error } {
+fn broken_rules(mut s: Store) -> str needs { std.sys.Fs } fails { Error } {
     let memories = query(mut s.db, "SELECT id, version, title, text, trashed, fold FROM memory ORDER BY id", [])?
     let links: u64 = 0
     let versions: u64 = 0
@@ -137,4 +137,41 @@ fn broken_invariant(mut s: Store) -> str needs { std.sys.Fs } fails { Error } {
     if scalar(mut s.db, "SELECT count(*) FROM version", [])? != .Some(versions.to_i64()) { return "stray versions" }
     if rows_as_text(mut s, "PRAGMA integrity_check")? != "2:ok\t\n" { return "integrity_check" }
     ""
+}
+
+/// The search index holds exactly the live memories, as their text is now.
+fn broken_index(mut s: Store) -> str needs { std.sys.Fs } fails { Error } {
+    let live = rows_as_text(mut s, "SELECT id FROM memory WHERE trashed IS NULL ORDER BY id")?
+    if rows_as_text(mut s, "SELECT DISTINCT memory FROM passage ORDER BY memory")? != live { return "passages are not those of the live memories" }
+    if scalar(mut s.db, "SELECT count(*) FROM pending WHERE id NOT IN (SELECT id FROM passage)", [])? != .Some(0) { return "a removed passage still waits for a vector" }
+    let rows = query(mut s.db, "SELECT id, title, text FROM memory WHERE trashed IS NULL", [])?
+    for r in 0..rows.len() {
+        let id = col_int(rows, r, 0)?
+        let text = col_str(rows, r, 2)?
+        let spans = passages_of(text)
+        let stored = query(mut s.db, "SELECT start, stop, id FROM passage WHERE memory = ? ORDER BY id", [int(id)])?
+        if stored.len() != spans.len() { return "memory $id has the wrong passages" }
+        for i in 0..spans.len() {
+            if col_int(stored, i, 0)? != spans[i].start.to_i64() || col_int(stored, i, 1)? != spans[i].end.to_i64() { return "memory $id has stale passages" }
+            // Every word of the passage and the title finds this row.
+            let words = words_of(text[spans[i].start..spans[i].end])
+            let named = words_of(col_str(rows, r, 1)?)
+            for column in ["body", "title"] {
+                let all: Vec<str> = []
+                let source = if column == "body" { words.view_of() } else { named.view_of() }
+                for w in 0..std.num.min(source.len(), 20u64) { all.push("\"${index_word(source[w])}\"") }
+                if all.is_empty() { continue }
+                let wanted = std.text.join(all, " ")
+                let found = scalar(mut s.db, "SELECT count(*) FROM passage_words WHERE passage_words MATCH ? AND rowid = ?", [txt(wanted), int(col_int(stored, i, 2)?)])?
+                if found != .Some(1) { return "memory $id: words of the $column are not indexed" }
+            }
+        }
+    }
+    ""
+}
+
+fn broken_invariant(mut s: Store) -> str needs { std.sys.Fs } fails { Error } {
+    let rules = broken_rules(mut s)?
+    if !rules.is_empty() { return rules }
+    broken_index(mut s)?
 }

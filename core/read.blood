@@ -144,7 +144,7 @@ fn actor_of(rows: bsqlite.RowSet, row: u64, id_column: u64) -> Actor fails { Err
     }
 }
 
-/// Columns: number, title, trashed, actor_id, actor_name, time, change.
+/// Columns: number, title, trashed, actor_id, actor_name, time, change, kind.
 fn version_info(rows: bsqlite.RowSet, row: u64) -> VersionInfo fails { Error } {
     VersionInfo {
         number: col_int(rows, row, 0)?,
@@ -153,6 +153,7 @@ fn version_info(rows: bsqlite.RowSet, row: u64) -> VersionInfo fails { Error } {
         actor: actor_of(rows, row, 3)?,
         time: col_int(rows, row, 5)?,
         change: col_int(rows, row, 6)?,
+        kind: kind_of(col_str(rows, row, 7)?)?,
     }
 }
 
@@ -165,7 +166,7 @@ pub fn Store.history(mut s: Store, id: i64, page: Page) -> Vec<VersionInfo>
     let (limit, offset) = page_params(page)
     let rows = query(
         mut s.db,
-        "SELECT number, title, trashed, actor_id, actor_name, time, change FROM version WHERE memory = ? ORDER BY number DESC LIMIT ? OFFSET ?",
+        "SELECT v.number, v.title, v.trashed, v.actor_id, v.actor_name, v.time, v.change, c.kind FROM version v JOIN change c ON c.id = v.change WHERE v.memory = ? ORDER BY v.number DESC LIMIT ? OFFSET ?",
         [int(id), int(limit), int(offset)],
     )?
     let out: Vec<VersionInfo> = []
@@ -180,11 +181,11 @@ pub fn Store.read_version(mut s: Store, id: i64, number: i64) -> Version
     s.heal()?
     let rows = query(
         mut s.db,
-        "SELECT number, title, trashed, actor_id, actor_name, time, change, text, merged_into FROM version WHERE memory = ? AND number = ?",
+        "SELECT v.number, v.title, v.trashed, v.actor_id, v.actor_name, v.time, v.change, c.kind, v.text, v.merged_into FROM version v JOIN change c ON c.id = v.change WHERE v.memory = ? AND v.number = ?",
         [int(id), int(number)],
     )?
     if rows.is_empty() { fail Error.NotFound { id } }
-    Version { info: version_info(rows, 0)?, text: col_str(rows, 0, 7)?, merged_into: col_opt_int(rows, 0, 8)? }
+    Version { info: version_info(rows, 0)?, text: col_str(rows, 0, 8)?, merged_into: col_opt_int(rows, 0, 9)? }
 }
 
 /// Every change, newest first, with the memories it touched.

@@ -7,7 +7,7 @@ pub fn Store.remove(mut s: Store, actor: Actor, at: Ref) -> Written
     fails { Error }
 {
     s.heal()?
-    in_transaction(mut s.db, "BEGIN IMMEDIATE") { mut db =>
+    write(mut s.db, s.model) { mut db =>
         let current = expect_live(mut db, at.id, .Some(at.version))?
         let state = State {
             title: current.state.title.clone(),
@@ -25,7 +25,7 @@ pub fn Store.restore(mut s: Store, actor: Actor, id: i64, title: Option<str> = .
     fails { Error }
 {
     s.heal()?
-    in_transaction(mut s.db, "BEGIN IMMEDIATE") { mut db =>
+    write(mut s.db, s.model) { mut db =>
         let current = load(mut db, id)?
         if current.state.trashed.is_none() { fail Error.NotInTrash { id } }
         let new_title = match title {
@@ -43,6 +43,7 @@ fn require_owner(actor: Actor) fails { Error } {
 /// Deletes one memory in Trash and all its versions. It cannot be undone.
 fn delete_for_good(mut db: bsqlite.Database, id: i64) needs { std.sys.Fs } fails { Error } {
     let _ = exec(mut db, "DELETE FROM link WHERE source = ?", [int(id)])?
+    unindex(mut db, id)?
     let _ = exec(mut db, "DELETE FROM version WHERE memory = ?", [int(id)])?
     let _ = exec(mut db, "DELETE FROM memory WHERE id = ?", [int(id)])?
 }
@@ -54,7 +55,7 @@ pub fn Store.purge(mut s: Store, actor: Actor, id: i64) -> i64
 {
     require_owner(actor)?
     s.heal()?
-    in_transaction(mut s.db, "BEGIN IMMEDIATE") { mut db =>
+    write(mut s.db, s.model) { mut db =>
         let current = load(mut db, id)?
         if current.state.trashed.is_none() { fail Error.NotInTrash { id } }
         let ctx = begin_change(mut db, actor, .Purge, .None)?
@@ -70,7 +71,7 @@ pub fn Store.empty_trash(mut s: Store, actor: Actor) -> Emptied
 {
     require_owner(actor)?
     s.heal()?
-    in_transaction(mut s.db, "BEGIN IMMEDIATE") { mut db =>
+    write(mut s.db, s.model) { mut db =>
         let rows = query(mut db, "SELECT id FROM memory WHERE trashed IS NOT NULL", [])?
         let count = rows.len()
         let change: i64 = 0

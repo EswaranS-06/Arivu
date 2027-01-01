@@ -1,6 +1,6 @@
 /// Arivu. Blood stays at 0.0.30 until the owner agrees to change it.
 Workspace {
-    members: ["app", "spikes/crash", "core", "spikes/core_crash", "search", "tests/model", "tests/core", "auth", "mcp_tools"]
+    members: ["app", "spikes/crash", "core", "spikes/core_crash", "search", "tests/model", "tests/core", "auth", "mcp_tools", "web"]
     toolchain: "0.0.30"
     grants: [
         Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }

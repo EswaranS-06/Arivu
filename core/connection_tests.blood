@@ -92,7 +92,7 @@ test "connections: a version 1 file gains the table and keeps its memories" {
         }
         let s = open(dir)?
         defer close(move s)
-        assert schema_version(mut s.db)? == 2
+        assert schema_version(mut s.db)? == 4
         assert s.find("Old")?.is_some()
         let _ = s.connection_add("A", "f", .Change)?
     }

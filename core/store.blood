@@ -14,6 +14,9 @@ pub linear struct Store {
     priv db: bsqlite.Database,
     priv path: str,
     priv wait_ms: u64,
+    /// Without a model, search is by words only.
+    priv model: Option<search.Model>,
+    priv vectors: Vectors,
 }
 
 /// Each entry takes the file from one schema version to the next. Never edit an
@@ -36,7 +39,20 @@ fn migrations() -> Vec<Vec<str>> {
         "CREATE UNIQUE INDEX connection_live_name ON connection (fold) WHERE off IS NULL",
         "CREATE INDEX connection_fold ON connection (fold)",
     ]
-    [move first, move second]
+    let third: Vec<str> = [
+        "CREATE TABLE setting (name TEXT PRIMARY KEY, value TEXT NOT NULL)",
+        "CREATE TABLE session (fingerprint TEXT PRIMARY KEY, used INTEGER NOT NULL)",
+    ]
+    // The search index. A memory in Trash has no passages. `version` says which
+    // text a passage was cut from, and `pending` lists the passages that wait
+    // for a vector.
+    let fourth: Vec<str> = [
+        "CREATE TABLE passage (id INTEGER PRIMARY KEY AUTOINCREMENT, memory INTEGER NOT NULL, version INTEGER NOT NULL, start INTEGER NOT NULL, stop INTEGER NOT NULL, vec BLOB)",
+        "CREATE INDEX passage_memory ON passage (memory)",
+        "CREATE TABLE pending (id INTEGER PRIMARY KEY)",
+        "CREATE VIRTUAL TABLE passage_words USING fts5 (title, body, content = '', contentless_delete = 1, tokenize = 'porter unicode61')",
+    ]
+    [move first, move second, move third, move fourth]
 }
 
 fn schema_version(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { Error } {
@@ -135,9 +151,9 @@ fn connect(path: str, wait_ms: u64 = 1000) -> bsqlite.Database needs { std.sys.F
 /// Refuses a file that is not empty and not one of Arivu's.
 fn require_ours(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Error } {
     let at = checked_version(mut db, migrations().len().to_i64())?
-    let tables = scalar(mut db, "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name IN ('memory', 'version', 'link', 'change', 'connection')", [])? ?? 0
+    let tables = scalar(mut db, "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name IN ('memory', 'version', 'link', 'change', 'connection', 'setting', 'session', 'passage', 'pending')", [])? ?? 0
     let others = scalar(mut db, "SELECT count(*) FROM sqlite_schema", [])? ?? 0
-    if (at == 0 && others != 0) || (at > 0 && tables != (if at == 1 { 4 } else { 5 })) { fail Error.NotArivu }
+    if (at == 0 && others != 0) || (at > 0 && tables != (if at == 1 { 4 } else if at == 2 { 5 } else if at == 3 { 7 } else { 9 })) { fail Error.NotArivu }
 }
 
 fn busy_wait(wait_ms: u64) -> std.time.Duration {
@@ -193,13 +209,16 @@ pub fn open_waiting(state: str, wait_ms: u64) -> Store
 
 fn open_once(path: str, wait_ms: u64) -> Store needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     let db = connect(path, std.num.min(wait_ms, OPEN_ATTEMPT_MS))?
-    let done = try { migrate(mut db, migrations())? }
+    let done = try {
+        migrate(mut db, migrations())?
+        index_stale(mut db)?
+    }
     if done is .Err(e) {
         bsqlite.Database.close(move db)
         fail e
     }
     db.set_busy_timeout(busy_wait(wait_ms))
-    Store { db, path: path.clone(), wait_ms }
+    Store { db, path: path.clone(), wait_ms, model: .None, vectors: no_vectors() }
 }
 
 pub fn close(move store: Store) needs { std.sys.Fs } {

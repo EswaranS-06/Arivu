@@ -56,6 +56,12 @@ pub fn load(path: str) -> Model needs { std.sys.Fs } fails { ModelError } {
     from_bytes(move data)?
 }
 
+/// What tells one model file from another: its size and checksum.
+pub fn Model.stamp(m: Model) -> str {
+    let d: [u8] = m.data
+    "${d.len()}:${word(d, 60).to_u64()}"
+}
+
 /// Checks `data` and takes it over. A bad file is an error here, never a trap later.
 pub fn from_bytes(move data: Vec<u8>) -> Model fails { ModelError } {
     let size = data.len()

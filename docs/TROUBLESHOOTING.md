@@ -44,7 +44,8 @@ It should answer `{"ok":true,"version":"0.1.0"}`. If you started Arivu on anothe
 | You see | Why | What to do |
 |---|---|---|
 | The AI does not use Arivu | It does not know that it should | Say "in Arivu", or [add the standing instruction](USING.md#make-your-ai-use-it-without-being-asked) |
-| The AI does not find a memory that exists | Search needs all the words as they are written | Ask with fewer or other words, or ask for the newest memories |
+| The AI does not find a memory that exists | The question shares no word with it, and search by meaning is off or did not catch it | Use a word from the memory. [Turn on search by meaning](INSTALL.md#search-by-meaning) |
+| `no usable model file at ..., so search is by words only` | The model file is missing or damaged. Arivu works, but does not search by meaning | [Make the model file](INSTALL.md#search-by-meaning), then restart |
 | "Memory 7 changed since you read it" | Another app changed it in between | Nothing is lost. The AI got the new text and should try again |
 | "Cannot undo: memory 7 changed after that change" | Undo would overwrite newer text | Undo the later change first |
 | An AI removed something by mistake | It is in Trash | [Undo the change](USING.md#when-something-goes-wrong-undo) |

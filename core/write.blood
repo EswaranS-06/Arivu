@@ -9,7 +9,7 @@ pub fn Store.create(mut s: Store, actor: Actor, title: str, text: str) -> Writte
     check_size(text)?
     check_links(text, "")?
     s.heal()?
-    in_transaction(mut s.db, "BEGIN IMMEDIATE") { mut db =>
+    write(mut s.db, s.model) { mut db =>
         let ctx = begin_change(mut db, actor, .Create, .None)?
         let state = State { title: stored.clone(), text: text.clone(), trashed: .None, merged_into: .None }
         let id = create_memory(mut db, ctx, state)?
@@ -59,7 +59,7 @@ pub fn Store.update(mut s: Store, actor: Actor, at: Ref, title: Option<str>, tex
 {
     if title.is_none() && text.is_none() { fail Error.NothingToChange }
     s.heal()?
-    in_transaction(mut s.db, "BEGIN IMMEDIATE") { mut db =>
+    write(mut s.db, s.model) { mut db =>
         retitle(mut db, actor, .Update, at, title, text)?
     }?
 }
@@ -70,7 +70,7 @@ pub fn Store.rename(mut s: Store, actor: Actor, at: Ref, title: str) -> Written
     fails { Error }
 {
     s.heal()?
-    in_transaction(mut s.db, "BEGIN IMMEDIATE") { mut db =>
+    write(mut s.db, s.model) { mut db =>
         retitle(mut db, actor, .Rename, at, .Some(title.clone()), .None)?
     }?
 }
@@ -102,7 +102,7 @@ fn Store.edit_text(mut s: Store, actor: Actor, kind: Kind, id: i64, version: Opt
     fails { Error }
 {
     s.heal()?
-    in_transaction(mut s.db, "BEGIN IMMEDIATE") { mut db =>
+    write(mut s.db, s.model) { mut db =>
         let current = expect_live(mut db, id, version)?
         let text = changed_text(current.state.text, change)?
         if text == current.state.text { fail Error.NothingToChange }

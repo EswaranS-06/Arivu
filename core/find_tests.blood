@@ -1,0 +1,321 @@
+/// Search by words, the index, and suggestions without a model. The model is
+/// checked end to end by `tests/quality/run_quality.py`.
+namespace core
+
+fn titles(found: Found) -> str {
+    let out = ""
+    for i in 0..found.hits.len() {
+        if i > 0 { out.push(",") }
+        out.push(found.hits[i].title)
+    }
+    out
+}
+
+fn asked(mut s: Store, query_text: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    titles(s.search(query_text, 8)?)
+}
+
+test "words: Tamil vowel signs and virama stay inside a word" {
+    assert words_of("குக்கரில் பருப்பு, தமிழ்!").len() == 3
+    assert words_of("குக்கரில் பருப்பு, தமிழ்!")[0] == "குக்கரில்"
+    assert words_of("Straße ஒன்று123 ℃ — x_y 漢字").len() == 6
+    assert index_word("cooker") == "cooker"
+    assert index_word("தம") == "9q00029800002990"
+}
+
+test "meaning: text mostly in a script the model does not read gets no vector" {
+    assert model_reads("Water filter, சரி")
+    assert model_reads("123 !?")
+    assert !model_reads("பருப்பு வேக மூன்று விசில் (cooker)")
+}
+
+test "find: a Tamil word is found whole, not by its letters" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        let _ = add(mut s, "One", "பருப்பு வேக மூன்று விசில்")?
+        // Shares the letters ப and ர with it, but no word.
+        let _ = add(mut s, "Two", "பர ப் பு ருப்")?
+        assert asked(mut s, "பருப்பு")? == "One"
+        assert asked(mut s, "விசில் போதும்")? == "One"
+        // The start of a word finds it in a short query.
+        assert asked(mut s, "மூன்")? == "One"
+    }
+}
+
+test "find: case is ignored, and a query is never read as FTS5 syntax" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        let _ = add(mut s, "Boiler", "The VALVE near the Boiler")?
+        let _ = add(mut s, "Other", "nothing")?
+        assert asked(mut s, "valve")? == "Boiler"
+        assert asked(mut s, "ÉCLAIR valve")? == "Boiler"
+        for hostile in ["\"valve", "valve\" OR \"nothing", "NEAR(valve", "title:valve", "valve AND NOT boiler", "*", "^valve", "(", "\"\"", "a\0b", "-valve +x"] {
+            let _ = s.search(hostile, 8)?
+        }
+        assert asked(mut s, "title:valve")? == "Boiler"
+        assert asked(mut s, "?!")? == ""
+    }
+}
+
+test "find: other forms of an English word, titles first, and linked neighbours" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        let _ = add(mut s, "Filters", "Change them yearly. See [[Shop]].")?
+        let _ = add(mut s, "Shop", "Opening hours")?
+        let _ = add(mut s, "Notes", "the filters were changed")?
+        let found = s.search("filter", 8)?
+        assert titles(found) == "Filters,Notes,Shop"
+        assert found.hits[2].snippet.starts_with("(linked with id 1) ")
+        // An exact title is first even when others match more often.
+        let _ = add(mut s, "Water", "plain")?
+        let _ = add(mut s, "Tank", "water water water")?
+        assert s.search("water", 1)?.hits[0].title == "Water"
+    }
+}
+
+test "find: a word deep in a long text is found, with its passage" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        let long = ""
+        for i in 0..200u64 { long.push("Line number $i of filler.\n\n") }
+        long.push("The zebra is here.\n")
+        let made = add(mut s, "Long", long)?
+        assert (scalar(mut s.db, "SELECT count(*) FROM passage WHERE memory = ?", [int(made.id)])? ?? 0i64) > 5
+        let found = s.search("zebra", 8)?
+        assert found.hits[0].snippet.contains("The zebra is here.")
+        assert broken_index(mut s)? == ""
+    }
+}
+
+test "passages: none is longer than the limit, and together they hold every word" {
+    let text = ""
+    for i in 0..300u64 { text.push("தமிழ்word$i ") }
+    let line = ""
+    while line.len() < 5000 { line.push("x") }
+    text.push(line)
+    let spans = passages_of(text)
+    let joined: u64 = 0
+    for i in 0..spans.len() {
+        assert spans[i].end - spans[i].start <= PASSAGE_MAX
+        assert text.is_char_boundary(spans[i].start) && text.is_char_boundary(spans[i].end)
+        joined += spans[i].end - spans[i].start
+    }
+    assert joined == text.len()
+    assert passages_of("").len() == 1
+}
+
+/// A file as the version before the search index left it.
+fn old_file(dir: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let s = open(dir)?
+    defer close(move s)
+    let _ = add(mut s, "Old one", "saved before the index")?
+    let gone = add(mut s, "Old gone", "in Trash")?
+    let _ = s.remove(ME, at(gone))?
+    for sql in ["DROP TABLE passage_words", "DROP TABLE passage", "DROP TABLE pending", "DELETE FROM setting WHERE name = 'index_stamp'", "PRAGMA user_version = 3"] {
+        run(mut s.db, sql)?
+    }
+}
+
+test "index: a file from an earlier version is indexed when it is opened" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        old_file(dir)?
+        let s = open(dir)?
+        defer close(move s)
+        assert broken_index(mut s)? == ""
+        assert asked(mut s, "index")? == "Old one"
+        assert scalar(mut s.db, "SELECT count(*) FROM pending", [])? == .Some(1)
+    }
+}
+
+/// What an earlier Arivu does to a file that has since been upgraded: it writes
+/// memories and leaves the index as it is.
+fn written_without_index(dir: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let s = open(dir)?
+    defer close(move s)
+    let _ = add(mut s, "Changed", "old words")?
+    let _ = add(mut s, "Removed", "going away")?
+    for sql in [
+        "UPDATE memory SET text = 'fresh words', version = 2 WHERE id = 1",
+        "UPDATE memory SET trashed = 1 WHERE id = 2",
+        "INSERT INTO memory (title, fold, text, version, origin, created, updated) VALUES ('Added', 'added', 'later words', 1, 1, 1, 1)",
+    ] {
+        run(mut s.db, sql)?
+    }
+}
+
+test "index: what an earlier Arivu wrote meanwhile is indexed at the next open" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        written_without_index(dir)?
+        let s = open(dir)?
+        defer close(move s)
+        assert broken_index(mut s)? == ""
+        assert asked(mut s, "fresh")? == "Changed"
+        assert asked(mut s, "old")? == ""
+        assert asked(mut s, "going away")? == ""
+        assert asked(mut s, "later")? == "Added"
+    }
+}
+
+test "vectors: read in batches they are the same, and only the newest are held" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        for i in 0..7u64 { let _ = add(mut s, "Memory $i", "text")? }
+        for i in 1..8u64 {
+            let vector: Vec<i8> = Vec.filled(search.DIM, i.to_i8())
+            vector[i] = 127
+            let _ = exec(mut s.db, "UPDATE passage SET vec = ? WHERE memory = ?", [blob_of(vector.view_of()), int(i.to_i64())])?
+        }
+        let all = load_vectors(mut s.db, 1, 1000, 1000)?
+        let stepped = load_vectors(mut s.db, 1, 3, 1000)?
+        assert all.memory.len() == 7 && stepped.memory == all.memory && stepped.flat == all.flat
+        assert stepped.ids == all.ids && stepped.means == all.means
+        let newest = load_vectors(mut s.db, 1, 3, 2)?
+        assert newest.memory.len() == 2 && newest.memory[0] == 6 && newest.memory[1] == 7
+    }
+}
+
+test "vectors: when they cannot be read, search goes on by words" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        let _ = add(mut s, "Kettle", "boils water")?
+        run(mut s.db, "UPDATE passage SET vec = 'broken'")?
+        s.reload_vectors(1)?
+        assert s.vectors.flat.is_empty() && s.vectors.stamp == 1
+        assert asked(mut s, "water")? == "Kettle"
+    }
+}
+
+test "find: common words are scored in the newest passages, rare ones everywhere" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        let _ = add(mut s, "First", "common zebra")?
+        for i in 0..40u64 { let _ = add(mut s, "Filler $i", "common other")? }
+        let found = by_words(mut s.db, ["common", "zebra"], 100, 20)?
+        assert found[0].id == 1
+        // The rare word takes little, so most of the share goes to the common one.
+        assert found.len() > 5 && found.len() < 25
+        assert by_words(mut s.db, ["common"], 100, 20)?.len() == 20
+        assert by_words(mut s.db, ["common"], 100, 1000)?.len() == 41
+    }
+}
+
+test "find: a very large file is asked for fewer words, the longest" {
+    assert affordable(["aa", "b", "cccc"], 100).len() == 3
+    let words: Vec<str> = []
+    for i in 0..16u64 { words.push("w$i") }
+    words.push("longest")
+    let few = affordable(words.view_of(), 10000000)
+    assert few.len() == 6 && few[0] == "longest"
+}
+
+test "find: a part of a word, a number inside a word, an emoji or a sign is found" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        let _ = add(mut s, "Org", "The organization pays the insurance, ₹4500. Code BlueElephant2024 🎉")?
+        let _ = add(mut s, "Bookshelf", "nothing here")?
+        let _ = add(mut s, "Reading", "a notebook with a progress report")?
+        for term in ["organizat", "insuran", "450", "elephant", "phant202", "🎉", "₹", "₹45", "ORGANIZAT"] {
+            let found = s.search(term, 8)?
+            assert found.hits.len() == 1 && found.hits[0].title == "Org"
+            assert !found.hits[0].snippet.is_empty()
+        }
+        assert asked(mut s, "gres")? == "Reading"
+        // A title match comes before a newer text match, and a whole word before both.
+        assert asked(mut s, "book")? == "Bookshelf,Reading"
+        let _ = add(mut s, "Last", "one book")?
+        assert asked(mut s, "book")? == "Bookshelf,Last,Reading"
+        // The text read is bounded; titles are all read.
+        let none: Set<i64> = Set.new()
+        assert by_substring(mut s.db, ["organizat"], none, 8, 1)?.is_empty()
+        let none: Set<i64> = Set.new()
+        assert by_substring(mut s.db, ["ookshel"], none, 8, 0)?.len() == 1
+    }
+}
+
+test "find: a hit whose memory is gone is left out" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        let _ = add(mut s, "Gone", "shared word")?
+        let _ = add(mut s, "Kept", "shared word")?
+        run(mut s.db, "DELETE FROM memory WHERE id = 1")?
+        assert asked(mut s, "shared")? == "Kept"
+    }
+}
+
+test "suggestions: many titles that start alike, and long titles" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        let _ = add(mut s, "Meeting one", "x")?
+        let _ = add(mut s, "Meeting two", "x")?
+        let long = "a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 end"
+        let _ = add(mut s, long, "x")?
+        let _ = add(mut s, "a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 other", "x")?
+        let text = "meeting meeting meeting two meeting two "
+        text.push(long)
+        let names = all_names(mut s.db)?
+        let found = named_in(names, text)
+        assert found.len() == 2 && found.contains(2) && found.contains(3)
+    }
+}
+
+test "suggestions: a title named in the other text, as whole words, unlinked ones only" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        let mine = add(mut s, "Water filter", "Bought at the Corner Shop. Runs on Tuesdays.")?
+        let shop = add(mut s, "Corner shop", "Opens at nine")?
+        let _ = add(mut s, "Run", "a title too short to name")?
+        let list = add(mut s, "Kitchen list", "Check the water filter.")?
+        let _ = add(mut s, "Filter", "part of another word: waterfilters")?
+        let _ = add(mut s, "Linked", "the [[Water filter]]")?
+        let found = s.related(mine.id)?
+        assert found.len() == 2
+        assert found[0].id == shop.id && found[0].why is .Names
+        for i in 0..found.len() {
+            if found[i].id == list.id { assert found[i].why is .Named }
+        }
+        let pairs = s.suggested_pairs()?
+        assert pairs.contains((mine.id, shop.id)) && pairs.contains((mine.id, list.id))
+        let _ = s.link_add(ME, mine.id, .None, "Corner shop")?
+        assert s.related(mine.id)?.len() == 1
+        let _ = s.remove(ME, Ref { id: list.id, version: 1 })?
+        assert s.related(list.id)?.is_empty()
+        assert s.very_similar(mine.id)?.is_none()
+    }
+}

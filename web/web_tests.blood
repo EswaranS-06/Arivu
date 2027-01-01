@@ -1,0 +1,115 @@
+namespace web
+
+fn cheap() -> Cost { Cost { mem_kib: 64u32, iterations: 1u32 } }
+
+test "a password is stored salted and slow, and only it matches" {
+    provide { std.sys.Host } {
+        let first = hash_password("correct horse", cheap())?
+        let second = hash_password("correct horse", cheap())?
+        assert first != second && first.starts_with("argon2id$$64$$1$$") && !first.contains("correct")
+        assert verify_password("correct horse", first) && verify_password("correct horse", second)
+        assert !verify_password("correct horsf", first) && !verify_password("", first)
+        for record in ["", "x", "argon2id$$64$$1$$aa$$bb", "argon2id$$9999999$$1$$00$$00", "argon2id$$64$$999$$00$$00", "argon2id$$64$$1$$zz$$zz"] {
+            assert !verify_password("correct horse", record)
+        }
+    }
+}
+
+test "a new password needs ten characters, counted as characters" {
+    assert password_problem("123456789").is_some()
+    assert password_problem("1234567890").is_none()
+    assert password_problem("தமிழ்").is_some()
+    assert password_problem("தமிழ் தமிழ்").is_none()
+    let long = ""
+    for i in 0..1025 { long.push("a") }
+    assert password_problem(long).is_some()
+}
+
+test "after five wrong tries the wait doubles from two seconds up to sixty" {
+    let g = Guard {}
+    let now: u64 = 1000000000000
+    for i in 0..4 {
+        g.failed(now)
+        assert g.wait(now).is_none()
+    }
+    for wanted in [2u64, 4, 8, 16, 32, 60, 60] {
+        g.failed(now)
+        assert (g.wait(now) ?? 0) == wanted
+        assert g.wait(now + wanted * 1000000000).is_none()
+    }
+    assert (g.wait(now + 59500000000) ?? 0) == 1
+    for i in 0..1000 { g.failed(now) }
+    assert (g.wait(now) ?? 0) == 60
+}
+
+test "only the files found in the site folder can be asked for" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("arivu-site-")?
+        defer { temp.close() ?? () }
+        let root = std.path.join(temp.path(), "site")
+        std.sys.Fs.make_dir_all("$root/pages")?
+        std.sys.write_text("$root/index.html", "<!doctype html>")?
+        std.sys.write_text("$root/pages/map.js", "export {}")?
+        std.sys.write_text("$root/notes.txt", "no")?
+        std.sys.write_text("$root/.hidden.js", "no")?
+        std.sys.write_text("${temp.path()}/secret.js", "no")?
+        let site = load_site(root)?
+        assert site.len() == 2
+        assert site.files.contains("/index.html") && site.files.contains("/pages/map.js")
+        assert load_site("$root/absent")?.len() == 0
+    }
+}
+
+test "only digits are a number in a path" {
+    assert id_of("12") == .Some(12)
+    for bad in ["", "-1", "+1", "1a", "0x1", "99999999999999999999", "..", "%31"] { assert id_of(bad).is_none() }
+}
+
+test "times are seconds, and a missing value is null in JSON" {
+    assert seconds(1999999999) == 1
+    let text = std.json.encode(ConnectionOut { id: 1, name: "A", read_only: false, created: 2, used: .None, off: .Some(3) })
+    assert text == "{\"id\":1,\"name\":\"A\",\"read_only\":false,\"created\":2,\"used\":null,\"off\":3}"
+}
+
+test "a snippet is the start of the text as one line" {
+    assert first_line("  # Title\n\n\tbody\r\n") == "# Title body"
+    let long = ""
+    for i in 0..400 { long.push("த") }
+    let cut = first_line(long)
+    assert cut.ends_with("…") && cut.len() == SNIPPET_CHARS * 3 + 3
+}
+
+test "a known browser waits for its own wrong tries only, and the table is bounded" {
+    let g = Guards {}
+    let now: u64 = 1000000000000
+    for i in 0..20 {
+        let guard = g.of(.None)
+        guard.failed(now)
+        g.keep(.None, guard)
+    }
+    assert g.of(.None).wait(now).is_some()
+    assert g.of(.Some("mine")).wait(now).is_none()
+    for i in 0..300 {
+        let id = "b$i"
+        let guard = g.of(.Some(id.clone()))
+        guard.failed(now)
+        g.keep(.Some(id.clone()), guard)
+    }
+    assert g.browsers.len() == MAX_BROWSERS
+    assert g.of(.Some("b0")).failures == 0 && g.of(.Some("b299")).failures == 1
+    g.keep(.Some("b299"), Guard {})
+    assert g.browsers.len() == MAX_BROWSERS - 1 && g.of(.Some("b299")).failures == 0
+}
+
+test "a browser signature holds only for its own id and key" {
+    let value = browser_value("key", "abcdefghijklmnopqrstuv")
+    assert value.starts_with("abcdefghijklmnopqrstuv.") && value.len() == BROWSER_ID_LEN + 44
+    assert value != browser_value("other", "abcdefghijklmnopqrstuv")
+}
+
+test "only an address, localhost or a listed name is answered" {
+    assert host_name("Box.Tail1234.TS.net.:9010") == "box.tail1234.ts.net"
+    assert host_name(" localhost ") == "localhost"
+    assert is_bracketed_ip("[::1]:9010") && is_bracketed_ip("[fd7a:115c::1]")
+    assert !is_bracketed_ip("[evil.example]") && !is_bracketed_ip("[::1]evil") && !is_bracketed_ip("[::1]x]")
+}

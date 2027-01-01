@@ -1,0 +1,521 @@
+/// The data service. The paths and fields are the contract in `docs/WEB.md`.
+/// Every change made here is the owner's.
+namespace web
+
+const MAX_QUERY_BYTES: u64 = 1000
+const MAX_LIST: u64 = 199
+const DEFAULT_LIST: u64 = 50
+/// Search has to keep every match before the asked page, so it stops here.
+const MAX_SEARCH_OFFSET: u64 = 10000
+const SNIPPET_CHARS: u64 = 160
+
+fn owner() -> core.Actor { core.Actor.Owner }
+
+fn seconds(ns: i64) -> i64 { ns / 1000000000 }
+
+fn later(ns: Option<i64>) -> Option<i64> {
+    match ns {
+        .Some(at) => .Some(seconds(at))
+        .None => .None
+    }
+}
+
+fn by(actor: core.Actor) -> Option<str> {
+    match actor {
+        .Owner => .None
+        .Connection { name, .. } => .Some(name.clone())
+    }
+}
+
+@derive(std.Json)
+struct Item { id: i64, title: str, version: i64, updated: i64, snippet: str }
+
+@derive(std.Json)
+struct Items { items: Vec<Item>, more: bool }
+
+@derive(std.Json)
+struct Title { id: i64, title: str }
+
+@derive(std.Json)
+struct Titles { items: Vec<Title> }
+
+@derive(std.Json)
+struct LinksOut { out: Vec<Title>, incoming: Vec<Title>, not_written: Vec<str> }
+
+@derive(std.Json)
+struct MemoryOut {
+    id: i64,
+    title: str,
+    text: str,
+    version: i64,
+    created: i64,
+    updated: i64,
+    by: Option<str>,
+    change: i64,
+    trashed: Option<i64>,
+    merged_into: Option<i64>,
+    links: LinksOut,
+}
+
+@derive(std.Json, Copy)
+struct Found { id: i64 }
+
+@derive(std.Json, Copy)
+struct WrittenOut { id: i64, version: i64, change: i64 }
+
+@derive(std.Json)
+struct HistoryRow { version: i64, title: str, by: Option<str>, time: i64, change: i64, kind: str }
+
+@derive(std.Json)
+struct HistoryOut { items: Vec<HistoryRow>, more: bool }
+
+@derive(std.Json)
+struct VersionOut { version: i64, title: str, text: str, by: Option<str>, time: i64 }
+
+@derive(std.Json)
+struct ChangeOut {
+    id: i64,
+    kind: str,
+    by: Option<str>,
+    time: i64,
+    undoes: Option<i64>,
+    can_undo: bool,
+    memories: Vec<Title>,
+    count: u64,
+}
+
+@derive(std.Json)
+struct Changes { items: Vec<ChangeOut>, more: bool }
+
+@derive(std.Json, Copy)
+struct UndoneOut { change: i64 }
+
+@derive(std.Json)
+struct TrashRow { id: i64, title: str, trashed: Option<i64> }
+
+@derive(std.Json)
+struct TrashOut { items: Vec<TrashRow>, more: bool, total: u64 }
+
+@derive(std.Json, Copy)
+struct CountOut { count: u64 }
+
+@derive(std.Json)
+struct GraphOut { nodes: Vec<Title>, edges: Vec<Vec<i64>> }
+
+@derive(std.Json)
+struct SuggestedGraph { nodes: Vec<Title>, edges: Vec<Vec<i64>>, suggested: Vec<Vec<i64>> }
+
+@derive(std.Json)
+struct RelatedRow { id: i64, title: str, why: str }
+
+@derive(std.Json)
+struct RelatedOut { items: Vec<RelatedRow> }
+
+@derive(std.Json)
+struct ConnectionOut { id: i64, name: str, read_only: bool, created: i64, used: Option<i64>, off: Option<i64> }
+
+@derive(std.Json)
+struct Connections { items: Vec<ConnectionOut> }
+
+@derive(std.Json)
+struct NewKey { id: i64, name: str, key: str }
+
+fn titles_of(links: Vec<core.LinkTo>) -> Vec<Title> {
+    let out: Vec<Title> = Vec.with_capacity(links.len())
+    for i in 0..links.len() { out.push(Title { id: links[i].id, title: links[i].title.clone() }) }
+    out
+}
+
+fn written(w: core.Written) -> http.Response {
+    json(WrittenOut { id: w.id, version: w.version, change: w.change })
+}
+
+/// The start of a text as one line.
+fn first_line(head: str) -> str {
+    let out = ""
+    let count: u64 = 0
+    let gap = false
+    for c in head.chars() {
+        let code: u32 = c
+        if std.text.is_whitespace(c) || code < 32 || (code >= 127 && code <= 159) {
+            gap = !out.is_empty()
+            continue
+        }
+        if count >= SNIPPET_CHARS {
+            out.push("…")
+            break
+        }
+        if gap {
+            out.push(" ")
+            count += 1
+            gap = false
+        }
+        std.text.push_char(mut out, c)
+        count += 1
+    }
+    out
+}
+
+/// `?offset=&limit=` within range.
+fn page_of(q: Query) -> core.Page fails { Bad } {
+    let offset = q.number("offset", 0)?
+    let limit = std.num.clamp(q.number("limit", DEFAULT_LIST)?, 1u64, MAX_LIST)
+    core.Page { offset, limit }
+}
+
+/// One more than the page, to know whether there are more.
+fn one_more(page: core.Page) -> core.Page {
+    core.Page { offset: page.offset, limit: page.limit + 1 }
+}
+
+fn list(mut store: core.Store, req: http.Request) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { core.Error, Bad }
+{
+    let q = query_of(req, ["q", "offset", "limit"])?
+    let words = q.text("q")
+    if words.len() > MAX_QUERY_BYTES { fail bad("The search is too long. Use a few words.") }
+    let page = page_of(q)?
+    let items: Vec<Item> = []
+    let more = false
+    if words.trim().is_empty() {
+        let rows = store.recent(one_more(page))?
+        more = rows.len() > page.limit
+        for i in 0..std.num.min(rows.len(), page.limit) {
+            let snippet = first_line(rows[i].head)
+            items.push(Item { id: rows[i].id, title: rows[i].title.clone(), version: rows[i].version, updated: seconds(rows[i].updated), snippet })
+        }
+    } else if page.offset <= MAX_SEARCH_OFFSET {
+        let found = store.search(words, page.offset + page.limit)?
+        more = found.more
+        for i in page.offset..found.hits.len() {
+            items.push(Item {
+                id: found.hits[i].id,
+                title: found.hits[i].title.clone(),
+                version: found.hits[i].version,
+                updated: seconds(found.hits[i].updated),
+                snippet: found.hits[i].snippet.clone(),
+            })
+        }
+    }
+    json(Items { items, more })
+}
+
+fn one_memory(mut store: core.Store, id: i64) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { core.Error }
+{
+    let memory = store.read(id)?
+    let last = store.last_change(id)?
+    let links = store.links_of(id)?
+    let not_written: Vec<str> = []
+    for i in 0..links.not_written.len() { not_written.push(links.not_written[i].clone()) }
+    json(MemoryOut {
+        id: memory.id,
+        title: memory.title.clone(),
+        text: memory.text.clone(),
+        version: memory.version,
+        created: seconds(memory.created),
+        updated: seconds(memory.updated),
+        by: by(last.actor),
+        change: last.change,
+        trashed: later(memory.trashed),
+        merged_into: memory.merged_into,
+        links: LinksOut { out: titles_of(links.out), incoming: titles_of(links.incoming), not_written },
+    })
+}
+
+fn create(mut store: core.Store, req: http.Request) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { core.Error, Bad }
+{
+    let doc = object_of(req, ["title", "text"])?
+    written(store.create(owner(), need_text(doc, "title")?, need_text(doc, "text")?)?)
+}
+
+fn update(mut store: core.Store, id: i64, req: http.Request) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { core.Error, Bad }
+{
+    let doc = object_of(req, ["version", "title", "text"])?
+    let version = need_number(doc, "version")?
+    let title = opt_text(doc, "title")?
+    let text = opt_text(doc, "text")?
+    written(store.update(owner(), core.Ref { id, version }, title, text)?)
+}
+
+/// `POST /api/memories/ID/WHAT`.
+fn memory_action(mut store: core.Store, id: i64, what: str, req: http.Request) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { core.Error, Bad }
+{
+    match what {
+        "remove" => {
+            let doc = object_of(req, ["version"])?
+            let version = need_number(doc, "version")?
+            written(store.remove(owner(), core.Ref { id, version })?)
+        }
+        "restore" => {
+            let doc = object_of(req, ["title"])?
+            let title = opt_text(doc, "title")?
+            written(store.restore(owner(), id, title)?)
+        }
+        "link" => {
+            let doc = object_of(req, ["version", "title"])?
+            let version = need_number(doc, "version")?
+            written(store.link_add(owner(), id, .Some(version), need_text(doc, "title")?)?)
+        }
+        "purge" => {
+            let _ = object_of(req, [])?
+            let _ = store.purge(owner(), id)?
+            done()
+        }
+        _ => nothing_here()
+    }
+}
+
+fn history(mut store: core.Store, id: i64, req: http.Request) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { core.Error, Bad }
+{
+    let page = page_of(query_of(req, ["offset"])?)?
+    // A number with no memory is not an empty history.
+    let _ = store.last_change(id)?
+    let rows = store.history(id, one_more(page))?
+    let items: Vec<HistoryRow> = []
+    for i in 0..std.num.min(rows.len(), page.limit) {
+        items.push(HistoryRow {
+            version: rows[i].number,
+            title: rows[i].title.clone(),
+            by: by(rows[i].actor),
+            time: seconds(rows[i].time),
+            change: rows[i].change,
+            kind: core.kind_name(rows[i].kind).clone(),
+        })
+    }
+    json(HistoryOut { items, more: rows.len() > page.limit })
+}
+
+fn one_version(mut store: core.Store, id: i64, number: i64) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { core.Error }
+{
+    let version = store.read_version(id, number)?
+    json(VersionOut {
+        version: version.info.number,
+        title: version.info.title.clone(),
+        text: version.text.clone(),
+        by: by(version.info.actor),
+        time: seconds(version.info.time),
+    })
+}
+
+fn changes(mut store: core.Store, req: http.Request) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { core.Error, Bad }
+{
+    let page = page_of(query_of(req, ["offset"])?)?
+    let rows = store.change_rows(one_more(page))?
+    let items: Vec<ChangeOut> = []
+    for i in 0..std.num.min(rows.len(), page.limit) {
+        let memories: Vec<Title> = []
+        for m in 0..rows[i].memories.len() {
+            memories.push(Title { id: rows[i].memories[m].id, title: rows[i].memories[m].title.clone() })
+        }
+        items.push(ChangeOut {
+            id: rows[i].id,
+            kind: core.kind_name(rows[i].kind).clone(),
+            by: by(rows[i].actor),
+            time: seconds(rows[i].time),
+            undoes: rows[i].undoes,
+            can_undo: rows[i].can_undo,
+            memories,
+            count: rows[i].count,
+        })
+    }
+    json(Changes { items, more: rows.len() > page.limit })
+}
+
+fn trash(mut store: core.Store, req: http.Request) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { core.Error, Bad }
+{
+    let page = page_of(query_of(req, ["offset"])?)?
+    let rows = store.list_trash(one_more(page))?
+    let items: Vec<TrashRow> = []
+    for i in 0..std.num.min(rows.len(), page.limit) {
+        items.push(TrashRow { id: rows[i].id, title: rows[i].title.clone(), trashed: later(rows[i].trashed) })
+    }
+    json(TrashOut { items, more: rows.len() > page.limit, total: store.trash_total()? })
+}
+
+fn related(mut store: core.Store, id: i64) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { core.Error }
+{
+    // A number with no memory is not an empty list.
+    let _ = store.last_change(id)?
+    let found = store.related(id)?
+    let items: Vec<RelatedRow> = []
+    for i in 0..found.len() {
+        items.push(RelatedRow { id: found[i].id, title: found[i].title.clone(), why: found[i].why.name().clone() })
+    }
+    json(RelatedOut { items })
+}
+
+fn pairs_of(pairs: Vec<(i64, i64)>) -> Vec<Vec<i64>> {
+    let out: Vec<Vec<i64>> = Vec.with_capacity(pairs.len())
+    for (from_id, to_id) in pairs {
+        let pair: Vec<i64> = [from_id, to_id]
+        out.push(move pair)
+    }
+    out
+}
+
+fn graph(mut store: core.Store, req: http.Request) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { core.Error, Bad }
+{
+    let wanted = query_of(req, ["suggested"])?.text("suggested")
+    if !(wanted == "" || wanted == "0" || wanted == "1") { fail bad("\"suggested\" must be 0 or 1.") }
+    let found = store.graph()?
+    let edges = pairs_of(found.edges)
+    let nodes = titles_of(found.nodes)
+    if wanted == "1" {
+        json(SuggestedGraph { nodes, edges, suggested: pairs_of(store.suggested_pairs()?) })
+    } else {
+        json(GraphOut { nodes, edges })
+    }
+}
+
+fn connections(mut store: core.Store) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { core.Error }
+{
+    let all = store.connections()?
+    let items: Vec<ConnectionOut> = []
+    for i in 0..all.len() {
+        items.push(ConnectionOut {
+            id: all[i].id,
+            name: all[i].name.clone(),
+            read_only: all[i].permission is .ReadOnly,
+            created: seconds(all[i].created),
+            used: later(all[i].used),
+            off: later(all[i].off),
+        })
+    }
+    json(Connections { items })
+}
+
+fn connect_ai(mut store: core.Store, req: http.Request) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { core.Error, Bad }
+{
+    let doc = object_of(req, ["name", "read_only"])?
+    let name = need_text(doc, "name")?
+    let permission = if need_flag(doc, "read_only")? { core.Permission.ReadOnly } else { core.Permission.Change }
+    let key = try { auth.new_key()? } catch {
+        std.os.Errno { .. } => return refuse(500, "no_random", "Arivu could not make a key. Try again.")
+    }
+    let id = store.connection_add(name, auth.fingerprint(key), permission)?
+    let all = store.connections()?
+    let stored = name.clone()
+    for i in 0..all.len() {
+        if all[i].id == id { stored = all[i].name.clone() }
+    }
+    json(NewKey { id, name: stored, key })
+}
+
+fn Web.api(mut w: Web, mut store: core.Store, path: str, req: http.Request) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio }
+    fails { core.Error, Bad }
+{
+    let parts = path.split("/")
+    // `/api/a/b/c` splits into "", "api", "a", "b", "c".
+    if parts.len() < 3 { return nothing_here() }
+    let what = parts[2].clone()
+    let method = req.method()
+    let get = method is .Get | .Head
+    let post = method is .Post
+    // Only these take a query; `query_of` checks which fields.
+    let takes_query = get && (path == "/api/memories" || path == "/api/titles" || path == "/api/find" ||
+        path == "/api/changes" || path == "/api/trash" || path == "/api/graph" || path.ends_with("/history"))
+    if !takes_query { let _ = query_of(req, [])? }
+    match parts.len() {
+        3 => match what {
+            "session" if get => session_state(mut store, req)?
+            "login" if post => w.login(mut store, req)?
+            "logout" if post => w.logout(mut store, req)?
+            "memories" if get => list(mut store, req)?
+            "memories" if post => create(mut store, req)?
+            "titles" if get => {
+                let q = query_of(req, ["q", "limit"])?
+                let typed = q.text("q")
+                if typed.len() > MAX_QUERY_BYTES { fail bad("The search is too long. Use a few words.") }
+                let limit = std.num.clamp(q.number("limit", 10)?, 1u64, 50u64)
+                json(Titles { items: titles_of(store.titles(typed, limit)?) })
+            }
+            "find" if get => {
+                let title = query_of(req, ["title"])?.text("title")
+                match store.find(title)? {
+                    .Some(id) => json(Found { id })
+                    .None => refuse(404, "not_found", "No memory has this title yet.")
+                }
+            }
+            "changes" if get => changes(mut store, req)?
+            "trash" if get => trash(mut store, req)?
+            "graph" if get => graph(mut store, req)?
+            "connections" if get => connections(mut store)?
+            "connections" if post => connect_ai(mut store, req)?
+            "compact" if get => w.compact.info()
+            "compact" if post => w.compact.begin(mut store, req)?
+            _ => nothing_here()
+        }
+        4 => {
+            if what == "trash" && parts[3] == "empty" && post {
+                let _ = object_of(req, [])?
+                let emptied = store.empty_trash(owner())?
+                json(CountOut { count: emptied.count })
+            } else if what == "compact" && id_of(parts[3]).is_some() && get {
+                w.compact.one(id_of(parts[3]) ?? 0)
+            } else if what == "memories" && id_of(parts[3]).is_some() && get {
+                one_memory(mut store, id_of(parts[3]) ?? 0)?
+            } else if what == "memories" && id_of(parts[3]).is_some() && method is .Put {
+                update(mut store, id_of(parts[3]) ?? 0, req)?
+            } else {
+                nothing_here()
+            }
+        }
+        5 => {
+            let .Some(id) = id_of(parts[3]) else { return nothing_here() }
+            let last = parts[4].clone()
+            if what == "memories" && post {
+                memory_action(mut store, id, last, req)?
+            } else if what == "memories" && last == "related" && get {
+                related(mut store, id)?
+            } else if what == "memories" && last == "history" && get {
+                history(mut store, id, req)?
+            } else if what == "changes" && last == "undo" && post {
+                let _ = object_of(req, [])?
+                let undone = store.undo(owner(), id)?
+                json(UndoneOut { change: undone.change })
+            } else if what == "connections" && last == "off" && post {
+                let _ = object_of(req, [])?
+                store.connection_off(id)?
+                done()
+            } else {
+                nothing_here()
+            }
+        }
+        6 => {
+            let .Some(id) = id_of(parts[3]) else { return nothing_here() }
+            let .Some(number) = id_of(parts[5]) else { return nothing_here() }
+            if what == "memories" && parts[4] == "versions" && get {
+                one_version(mut store, id, number)?
+            } else {
+                nothing_here()
+            }
+        }
+        _ => nothing_here()
+    }
+}

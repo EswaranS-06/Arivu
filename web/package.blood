@@ -1,0 +1,15 @@
+/// The website's server side: the site files and the data service under `/api`.
+Package {
+    name: "web"
+    src: "."
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Env]
+    deps: [
+        Dep { name: "auth", caps: [.Random] }
+        Dep { name: "core", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    test_deps: [
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+}

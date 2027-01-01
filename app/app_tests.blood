@@ -31,7 +31,7 @@ fn test_hub(dir: str) -> std.sync.Shared<std.sync.Mutex<Hub>>
 {
     let change = mcp_server(.Change)?
     let read_only = mcp_server(.ReadOnly)?
-    std.sync.Shared.new_mutex(new_hub(core.open(dir)?, move change, move read_only))
+    std.sync.Shared.new_mutex(new_hub(core.open(dir)?, move change, move read_only, web.Web.new(web.Site.empty(), false)))
 }
 
 test "the health check answers with the version" {

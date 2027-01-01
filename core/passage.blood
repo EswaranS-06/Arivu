@@ -1,0 +1,66 @@
+/// Cutting a memory into the passages that are searched.
+namespace core
+
+/// A passage ends at a blank line or a heading once it has this many bytes.
+const PASSAGE_BYTES: u64 = 500
+/// No passage is longer.
+const PASSAGE_MAX: u64 = 1200
+
+@derive(Copy)
+struct Span { start: u64, end: u64 }
+
+fn is_blank(text: str, from: u64, to: u64) -> bool {
+    for i in from..to {
+        let c = text.byte(i)
+        if c != ' ' && c != '\t' && c != '\r' && c != '\n' { return false }
+    }
+    true
+}
+
+/// Where to cut a line that is too long: after the last space before `most`, or
+/// else at the last whole character.
+fn cut_point(text: str, from: u64, most: u64) -> u64 {
+    let at = most
+    while at > from + PASSAGE_BYTES {
+        if text.byte(at - 1) == ' ' { return at }
+        at -= 1
+    }
+    let at = most
+    while at > from + 1 && !text.is_char_boundary(at) { at -= 1 }
+    at
+}
+
+fn add_span(text: str, mut spans: Vec<Span>, start: u64, end: u64) {
+    if end > start && !is_blank(text, start, end) { spans.push(Span { start, end }) }
+}
+
+/// The passages of `text`, in order. There is always at least one, so that the
+/// title of an empty memory is found.
+fn passages_of(text: str) -> Vec<Span> {
+    let spans: Vec<Span> = []
+    let start: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let end = at
+        while end < text.len() && text.byte(end) != '\n' { end += 1 }
+        if end < text.len() { end += 1 }
+        let heading = text.byte(at) == '#'
+        if (heading && at - start >= PASSAGE_BYTES / 4) || (end - start > PASSAGE_MAX && at > start) {
+            add_span(text, mut spans, start, at)
+            start = at
+        }
+        while end - start > PASSAGE_MAX {
+            let cut = cut_point(text, start, start + PASSAGE_MAX)
+            add_span(text, mut spans, start, cut)
+            start = cut
+        }
+        if end - start >= PASSAGE_BYTES && is_blank(text, at, end) {
+            add_span(text, mut spans, start, end)
+            start = end
+        }
+        at = end
+    }
+    add_span(text, mut spans, start, text.len())
+    if spans.is_empty() { spans.push(Span { start: 0, end: 0 }) }
+    spans
+}

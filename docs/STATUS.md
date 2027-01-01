@@ -1,9 +1,9 @@
 # Status
 
-Last updated: 1 January 2027
+Last updated: 2 January 2027
 
-**Now:** stages 0, 1 and 2 are done. On 1 January 2027 a memory saved with Claude Code's key was found by the real Antigravity CLI over the private network.
-**Next:** wait for the owner's yes, then stage 3 (Search and links).
+**Now:** stages 0, 1 and 2 are done. Stage 3 (search and links) is built and `./check.sh` passes. The pages that show suggestions and the dashed lines are website work and are not covered here.
+**Next:** the owner restarts the server with the new build and tries search and suggestions.
 
 **Address:** port 9010. The owner asked for 9000, but another app on the server uses it. Test over the private Tailscale network first. Cloudflare Tunnel comes later, in stage 5.
 
@@ -14,7 +14,7 @@ Last updated: 1 January 2027
 - [x] 0 Prove the risky parts
 - [x] 1 Memory core (built and reviewed; waiting for the owner)
 - [x] 2 First AI connected
-- [ ] 3 Search and links
+- [x] 3 Search and links (built; waiting for the owner)
 - [ ] 4 Website
 - [ ] 5 Web chatbots
 - [ ] 6 Finish
@@ -39,7 +39,7 @@ Last updated: 1 January 2027
 
 ### How it behaves
 
-- `version` holds every state, the current one too. A new index for stage 3 goes in `reindex` (`core/state.blood`); also remove it in `delete_for_good` (`core/trash.blood`).
+- `version` holds every state, the current one too. The search index is kept by `reindex` (`core/state.blood`) and `delete_for_good` (`core/trash.blood`).
 - A schema change is a new entry in `migrations()` (`core/store.blood`); then update the table count in `prepare_connection`.
 - A change that was undone does not count as a later change, so changes can be undone one by one, newest first.
 - `link_add` may omit the version (it only adds); `link_remove` may not.
@@ -91,7 +91,7 @@ Last updated: 1 January 2027
 
 ### Code
 
-`auth/` keys; `core/connection.blood` storage (schema step 2); `core/search_scan.blood` temporary search, which stage 3 replaces; `mcp_tools/` the ten tools and two prompts; `app/server.blood` HTTP, `app/stdio.blood` bridge, `app/cli.blood` commands.
+`auth/` keys; `core/connection.blood` storage (schema step 2); `mcp_tools/` the ten tools and two prompts; `app/server.blood` HTTP, `app/stdio.blood` bridge, `app/cli.blood` commands.
 
 ### How it behaves
 
@@ -101,7 +101,7 @@ Last updated: 1 January 2027
 - Refusals are JSON-RPC errors with `id: null`, code -32001. `stdio` sends them again under the waiting request's id.
 - `stdio` never resends. "cannot reach" means nothing was sent; "no reply" means the change may have been saved.
 - Key commands wait up to 15 s for the server to finish writing.
-- Search reads one memory at a time, so there is no limit on total text. `memory_search` says when more memories match than it shows.
+- `memory_search` says when more memories match than it shows. How it searches: see stage 3.
 - `memory_link` list takes `from` to show links past the first 50; `memory_read` reads a repeated id once.
 - Read-only keys see `memory_search`, `memory_read` and `memory_link` (list only), and no prompts.
 - `memory_read` caps text at about 100 KB and says how to get the rest with `from`.
@@ -111,7 +111,6 @@ Last updated: 1 January 2027
 
 ### Known limits
 
-- Search is a simple scan: words must appear as written (no stemming or meaning).
 - Someone without a key who can reach the port can keep all 1,000 connections full by opening about 70 a second; everyone else is refused while they do. Look at this again before stage 5.
 - A request that takes more than 15 s to upload is refused.
 - The 1,000 connections need a process limit of at least 1,024 open files.
@@ -134,6 +133,67 @@ Last updated: 1 January 2027
 - `std.sys.IoKind` calls "already exists" `.Exists`.
 - Blood's build cache (`~/.cache/blood/v1`) grows by gigabytes when sources are copied to other folders. It can be deleted. One build uses about 1.5 GB of memory, so run one at a time on this server.
 - An HTTP `204` reply has no `Content-Length`, so a raw test client must not wait for one.
+
+## Stage 3: search and links
+
+`./check.sh` passes: 159 Blood tests, the MCP and web end-to-end tests, and `tests/quality/run_quality.py` (`--speed` times 5,000 memories, `--old BINARY` compares save time, `--misses` lists what was not found).
+
+### Code
+
+`core/words.blood` splitting and folding; `core/passage.blood` passages; `core/index.blood` index and vectors; `core/find.blood` search; `core/suggest.blood` suggestions; `search/` the model.
+
+### How it behaves
+
+- Schema step 4: `passage` (memory, version, byte range, 256-byte vector), `passage_words` (FTS5, contentless), `pending` (passages waiting for a vector). A memory in Trash has no passages. Every text change updates them in the same transaction.
+- A passage is about 500 to 1,200 bytes, cut at blank lines and headings.
+- Words are split by Arivu, not by FTS5, so Tamil vowel signs stay in their word. A word with any character past the Latin letters is indexed as `9q` plus seven digits for each character. Queries are quoted words only, so no query is read as FTS5 syntax.
+- English forms match (porter). In a query of up to 3 words, a word may be the start of one. Common English words are left out of queries; the first 16 different other words count.
+- `bsqlite` has no `OR`, `rank` or column filters in `MATCH`: each word is asked for alone and the BM25 scores are added.
+- A search scores about 40,000 matching passages over all its words: rare words everywhere, common ones only in the newest passages (judged from the last 2,000). Past 1,000,000 words × passages it asks for fewer words (at least 6, the longest).
+- Parts of words: when fewer memories match by words than asked for, memories holding every typed piece inside the title or text are added after the word matches (this finds `organizat`, digits in a number, emoji, `₹`). All titles are read, and 16 MiB of text, newest first.
+- Vectors are read 20,000 passages at a time, and only the 150,000 newest are held. If they cannot be read, search goes by words.
+- Ranking: exact title first; then reciprocal rank fusion (k = 20, equal weights) of BM25 and cosine (at least 0.25); then, if there is room, neighbours linked with the first 3 hits, marked `(linked with id N)`.
+- `memory_search` takes `max_chars` (200 to 20,000): the size of the results. Default reply as before: 8 results, 160-character passages.
+- Model: `ARIVU_MODEL`, default `<state>/model/arivu-embed-v1.bin`. Missing or damaged: one log line, words only. A different model file: all vectors are made again at start, 200 passages a step.
+- Text that is mostly not in Latin letters gets no vector: the model is English, and unrelated Tamil notes came out 0.9 alike.
+- Suggestions: a title named as whole words (titles of one word need 4 bytes and must not be a common word; the first 64 KiB of a text are looked at; a title is looked up by its first 12 words, and at most 200 longer ones are checked for a text), or cosine of the memory means at least 0.60. `memory_link` list shows up to 5. `memory_create` warns at 0.80 (on the samples, all 4 pairs above it were real near-duplicates) and never changes anything.
+- The map (`/api/graph?suggested=1`) looks from the 300 most recently changed memories only (names in their first 8 KiB), at most 2 pairs for each memory.
+- On open, memories whose passages do not match their version are indexed again. This covers old files, and changes an older server made after a newer program upgraded the file.
+
+### Measured (release, this server)
+
+- The 50 questions, right memory in the top 5: words only 48 (96%); words and meaning 50 (100%). Word and exact-title questions 20 of 20 both ways. Tamil 5 of 5, by words.
+- 5,000 sample-sized memories: search median 5 ms, worst 19 ms; first search after a save 15 ms; related 9 ms; graph 14 ms, with suggestions 107 ms; memory 35 MB at rest, 81 MB at its highest.
+- Indexing an earlier version's file of 5,000 memories: 1.6 s (once). Making 5,000 vectors: 0.35 s. Start when indexed: 0.04 s.
+- Save at 5,000: median 0.9 ms (before: 0.6 ms), worst 33 ms. A 1 MB memory: 0.2 s to save (before: 15 ms). A rename rewriting 3,000 memories: 0.9 s, its undo 1.0 s.
+- 5,000 memories of about 3 KB (24,000 passages): search median 24 ms, worst 59 ms; graph with suggestions 185 ms; 74 MB.
+- Large files, 16 common words: 250 ms at 62,000 passages, 270 ms at 182,000, 410 ms at 300,000. Memory at its highest: 96, 149 and 166 MB. First search after a change: 225, 450 and 525 ms.
+- 5,000 titles starting alike and 300 texts repeating that word: graph with suggestions 140 ms.
+
+### Known limits
+
+- No stemming or meaning for Tamil: a word with an ending (`குக்கரில்`) does not find the bare word (`குக்கர்`) unless the query is short and the bare word is what is typed.
+- Search and memory use grow with the number of passages, not memories. Past about 25,000 passages a common word can take over 50 ms, past about 200,000 a long query over 300 ms and memory over 150 MB.
+- On large files a common word can miss an older memory that no rarer word, part of a word or meaning finds.
+- Parts of words are only looked for when few memories match whole words, and in older text only within the 16 MiB.
+- Every vector is read again at the first search after any change.
+- Suggestions and the similar warning compare the mean of a memory's passages, so one shared part of two long memories is not noticed.
+- The index doubles some of the text on disk, and `bsqlite` writes it: a normal SQLite needs 3.43 or newer to read the file.
+- After a newer Arivu has opened a memory file (server or `arivu password`), restart the running server. An older program cannot open the file again.
+- Not tried: a browser showing the new routes, a real AI app with the new tools, `shrink_model.py` from the steps in `INSTALL.md` on a fresh machine.
+
+## Compact (2 January 2027)
+
+Built; `./check.sh` passes. Contract: the last section of `docs/WEB.md`. Code: `web/compact.blood`, the "Compact" part of `web/site/pages/copy.js`, `tools/model/`. Settings: `ARIVU_COMPACT_CMD` (default `./tools/model/send.sh`), `ARIVU_COMPACT_ENV` (default `./.env`).
+
+- The server starts the script through `/bin/sh` in the background and looks at files in `state/compact/` when the page asks. Only paths are on the command line.
+- The latest result is held in memory only: a restart forgets it, and a job that was running is reported as failed. Its script is not stopped; it ends by itself.
+- Tests use a stand-in script. Not tried: this path against the real model machine.
+
+### Blood traps found
+
+- `std.sys.Process.run` waits for the child. To start something and go on, run `/bin/sh -c '( ... ) >/dev/null 2>&1 &'`.
+- A child of the server inherits its blocked stop signals (`std.sys.Signals.open`); `env --default-signal` restores them.
 
 ## Stage 0 tasks
 
@@ -212,3 +272,49 @@ Result (1 January 2027): word-piece ids match Python on every text (162 golden t
 - `blood lint` warnings fail `./check.sh` before any test runs.
 - A passing test's output is hidden. Tests run from the repository root.
 - A direct `Dep` on a workspace package needs its `caps` written out: `Dep { name: "search", caps: [.Fs] }`.
+
+## Stage 4: website server
+
+The server side of `docs/WEB.md` is done and `./check.sh` passes (135 Blood tests, then `tests/mcp/run_mcp.py` and `tests/web/run_web.py`). The pages in `web/site/` are separate work; this section does not cover them, and they have not been tried in a real browser against this server.
+
+### Commands
+
+- `./run.sh password`: set the website password. Asks twice without showing it; when stdin is not a terminal it reads the first line. At least 10 characters. It signs every browser out. It works while the server runs.
+- Settings: `ARIVU_SITE` (default `./web/site`, relative to where Arivu is started), `ARIVU_HTTPS=1` (the cookie gets `Secure`; any value but `1`, `0` or empty stops the start).
+- `python3 -I tests/web/run_web.py BINARY`: every route of `WEB.md` over real HTTP, about 4 s.
+
+### Code
+
+`web/`: `site.blood` files, `web.blood` who may call, `session.blood` sign in and out, `api.blood` routes, `input.blood` what is accepted, `reply.blood` headers and errors, `password.blood` hash and wait. `core/owner.blood` password record and sessions (schema step 3: tables `setting`, `session`); `core/views.blood` read calls for the pages.
+
+### How it behaves
+
+- Site files (`html`, `css`, `js`, `svg`, `woff2`, not hidden, three folders deep, 16 MiB in all) are read into memory at start-up. **Restart Arivu after changing a page.** A request path is only compared with that list. Answers have an `ETag` and `no-cache`, and are gzipped when the browser allows it.
+- A request is judged from its head: a caller who is not signed in never makes Arivu read a body, except `/api/login` (8 KB at most).
+- Password: Argon2id, 46 MiB, 6 passes, 1 lane; the cost is stored with the hash. Measured: 105 to 125 ms; server memory 11 MB at rest, 58 MB at the peak of a sign-in, back to 11 MB after.
+- After 5 wrong passwords: wait 2, 4, 8, 16, 32, then 60 s, checked before hashing. The `http` package does not give a handler the caller's address, so callers are told apart by a cookie: signing in also sets `arivu_browser` (HMAC signed with a key in `setting`, `Path=/api/login`, kept 400 days, still there after signing out). A browser with a right signature has its own count (at most 256 are kept, the oldest dropped); everyone else shares one. A right password clears the count it was counted in, a restart clears all.
+- Only `GET /api/session` and `POST /api/login` work without a session; everything else is refused from the head, before a body is read.
+- The website (pages and `/api`) answers only when `Host` is an IPv4 or IPv6 address, `localhost`, or a name in `ARIVU_HOST` (comma separated; port and final dot ignored), against DNS rebinding. Anything else: 403, `unknown_host` on `/api`. **A Tailscale MagicDNS name must be added**, as must a Cloudflare host name later: `ARIVU_HOST=box.tail1234.ts.net ./run.sh`. `/mcp` and `/healthz` do not check it.
+- A query counts its first 16 different words, on the website and in `memory_search`.
+- A session ends 30 days after its last use (saved at most once an hour). The cookie itself is kept 400 days.
+- Graph at 5,000 memories and 20,000 links (release): 15 to 21 ms, 384 KB. Same size: list 5 ms, search 16 ms, changes 4 ms.
+- Errors beyond `WEB.md`: `bad_request` (400, unknown or wrong field, named), `forbidden` (403, no `X-Arivu` or foreign `Origin`), `unknown_host` (403), `too_large` (413). The other codes are `core.Error.code()`. With no password set, sign-in answers `wrong_password` and says to run `arivu password`. `title_taken` also carries `id`.
+- `Origin` must be `http://` or `https://` followed by the `Host` header exactly.
+
+### Known limits
+
+- Search results past position 10,000 are not given.
+- A list gives at most 199 entries a page. The graph stops at 50,000 memories and 200,000 links, without saying so. A memory shows at most 1,000 links of each kind.
+- The one thread waits while a password is hashed. Strangers can make it hash 5 times at once and then once a minute; there is no limit on the other website calls.
+- While someone keeps guessing, a browser that has never signed in (new, or its cookies cleared) can hardly get a turn: sign in from a known one, or stop the guesser.
+- A rename, and undoing it, rewrites every memory that links to it in one go: with thousands of them every other request waits for seconds.
+- 1,000 idle connections fill the server and others are refused (see stage 2); the website is affected too.
+- Once this version has opened a memory file (server or `arivu password`), an older binary refuses it (`newer_schema`). Back up first and restart the running server.
+
+### Blood traps found in stage 4
+
+- A `$` in a string is written `$$`, not `\$`.
+- A package's `caps` must cover every capability of its `http` dependency, and so must the `Dep` on that package. Asking for a password needs `.Tty`.
+- `std.json.Doc` views the bytes it parsed: return it with `from { req }`, not from a temporary.
+- `http.call` runs only `handle`; use `http.call_gated` to run `check_head` too. A route pattern `/api/*rest` catches the rest of a path.
+- `std.sys.Stdio.read_all_bytes(max)` reads piped input; `std.sys.Tty.prompt_no_echo` refuses anything that is not a terminal.

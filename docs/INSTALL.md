@@ -61,6 +61,22 @@ Follow [Start in 5 steps](../README.md#start-in-5-steps) in the README. This is 
 
 On the first start, Arivu makes a folder named `state` with an empty memory file in it. Only your user can read it.
 
+## Search by meaning
+
+Arivu finds memories by their words. To also find them by meaning, and to get better link suggestions, make the model file once. It downloads a small public model (`minishlab/potion-retrieval-32M`) and shrinks it to 17 MB:
+
+```bash
+cd ~/arivu
+python3 -m venv /tmp/arivu-model-tools
+/tmp/arivu-model-tools/bin/pip install numpy huggingface_hub safetensors tokenizers
+/tmp/arivu-model-tools/bin/python tools/shrink_model.py
+rm -r /tmp/arivu-model-tools
+```
+
+If the second line fails, first run `sudo apt install python3-venv`. The file is written to `state/model/arivu-embed-v1.bin`. Restart Arivu: it reads the file and indexes your memories. To keep the file elsewhere, set `ARIVU_MODEL` to its path. Without the file Arivu says so once when it starts, and searches by words only.
+
+The model knows English. Text in other scripts, such as Tamil, is found by its words.
+
 ## Keep it running
 
 `./run.sh` stops when you close its window. To start it in the background instead:

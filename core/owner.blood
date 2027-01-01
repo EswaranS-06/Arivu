@@ -1,0 +1,110 @@
+/// The owner's password record and signed-in sessions of the website. Only the
+/// SHA-256 fingerprint of a session token is ever stored.
+namespace core
+
+/// A session ends this long after its last use.
+pub const SESSION_IDLE_NS: i64 = 2592000000000000
+/// The last use is saved at most this often, so that reads do not turn into writes.
+const SESSION_TOUCH_NS: i64 = 3600000000000
+const PASSWORD_SETTING: str = "password"
+const BROWSER_SETTING: str = "browser_key"
+
+fn stored_password(mut db: bsqlite.Database) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    stored_setting(mut db, PASSWORD_SETTING)?
+}
+
+/// The owner's password as it is stored (a salted hash), if one is set.
+pub fn Store.password_record(mut s: Store) -> Option<str>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    s.heal()?
+    stored_password(mut s.db)?
+}
+
+/// Saves a new password record and ends every session.
+pub fn Store.password_set(mut s: Store, record: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    s.heal()?
+    in_transaction(mut s.db, "BEGIN IMMEDIATE") { mut db =>
+        let _ = exec(mut db, "INSERT OR REPLACE INTO setting (name, value) VALUES (?, ?)", [txt(PASSWORD_SETTING), txt(record)])?
+        let _ = exec(mut db, "DELETE FROM session", [])?
+    }?
+}
+
+/// Starts a session, unless the password is no longer the one `record` that was
+/// checked. Sessions that have run out are deleted.
+pub fn Store.session_add(mut s: Store, fingerprint: str, record: str) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    s.heal()?
+    let now = std.sys.Clock.wall().ns
+    in_transaction(mut s.db, "BEGIN IMMEDIATE") { mut db =>
+        let same = match stored_password(mut db)? {
+            .Some(current) => current == record
+            .None => false
+        }
+        if same {
+            let _ = exec(mut db, "DELETE FROM session WHERE used < ?", [int(now - SESSION_IDLE_NS)])?
+            let _ = exec(mut db, "INSERT OR REPLACE INTO session (fingerprint, used) VALUES (?, ?)", [txt(fingerprint), int(now)])?
+        }
+        same
+    }?
+}
+
+/// Whether this session is still good. Using it keeps it alive.
+pub fn Store.session_check(mut s: Store, fingerprint: str) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    s.heal()?
+    let rows = query(mut s.db, "SELECT used FROM session WHERE fingerprint = ?", [txt(fingerprint)])?
+    if rows.is_empty() { return false }
+    let used = col_int(rows, 0, 0)?
+    let now = std.sys.Clock.wall().ns
+    if now - used > SESSION_IDLE_NS { return false }
+    if now - used >= SESSION_TOUCH_NS {
+        // Only the time of last use: a failure to save it must not end the session.
+        match (try s.db.exec_params("UPDATE session SET used = ? WHERE fingerprint = ?", [int(now), txt(fingerprint)])) {
+            .Ok(_) | .Err(_) => ()
+        }
+    }
+    true
+}
+
+pub fn Store.session_remove(mut s: Store, fingerprint: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    s.heal()?
+    let _ = exec(mut s.db, "DELETE FROM session WHERE fingerprint = ?", [txt(fingerprint)])?
+}
+
+fn stored_setting(mut db: bsqlite.Database, name: str) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let rows = query(mut db, "SELECT value FROM setting WHERE name = ?", [txt(name)])?
+    if rows.is_empty() { return .None }
+    .Some(col_str(rows, 0, 0)?)
+}
+
+/// The key the website signs its "known browser" cookie with, once there is one.
+pub fn Store.browser_key(mut s: Store) -> Option<str>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    s.heal()?
+    stored_setting(mut s.db, BROWSER_SETTING)?
+}
+
+/// Saves `fresh` as that key unless there is one, and returns the one kept.
+pub fn Store.browser_key_keep(mut s: Store, fresh: str) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    s.heal()?
+    let _ = exec(mut s.db, "INSERT OR IGNORE INTO setting (name, value) VALUES (?, ?)", [txt(BROWSER_SETTING), txt(fresh)])?
+    let .Some(kept) = stored_setting(mut s.db, BROWSER_SETTING)? else { fail Error.Corrupt }
+    kept
+}

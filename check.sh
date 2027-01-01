@@ -13,4 +13,13 @@ e2e="$(mktemp -d)"
 trap 'rm -rf "$e2e"' EXIT
 blood build app.main --release -o "$e2e/arivu"
 python3 -I tests/mcp/run_mcp.py "$e2e/arivu"
+python3 -I tests/web/run_web.py "$e2e/arivu"
+# Search quality on the samples; says SKIPPED without the model file.
+python3 -I tests/quality/run_quality.py "$e2e/arivu"
+# The pages' Markdown reader. It is the only check that needs Node.
+if command -v node >/dev/null; then
+    node tests/web/markdown_test.mjs
+else
+    echo "WARNING: node is not installed, so the Markdown checks of the website were skipped"
+fi
 [[ -f state/model/arivu-embed-v1.bin ]] || echo "WARNING: model file missing, so the model checks were skipped"

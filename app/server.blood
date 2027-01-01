@@ -1,4 +1,4 @@
-/// The web side: `/healthz` and `/mcp`.
+/// The web side: `/healthz`, `/mcp`, and the website (package `web`).
 ///
 /// The head of a request is judged before its body is read, so only a caller
 /// with a working key can make Arivu buffer or parse anything.
@@ -9,6 +9,9 @@ const ROUTE_HEALTH: u32 = 1
 const ROUTE_MCP_POST: u32 = 2
 const ROUTE_MCP_GET: u32 = 3
 const ROUTE_MCP_DELETE: u32 = 4
+/// A `/api` request with a body. The site files and reads need no route.
+const ROUTE_API_POST: u32 = 5
+const ROUTE_API_PUT: u32 = 6
 /// A 1 MB text with every byte escaped as `\u00XX` is 6 MB.
 const MAX_BODY: u64 = 8388608
 const CALLS_PER_MINUTE: u64 = 300
@@ -33,6 +36,7 @@ struct Hub {
     change: mcp.http.Server,
     read_only: mcp.http.Server,
     limits: Map<i64, ratelimit.Limiter>,
+    web: web.Web,
 }
 
 fn mcp_server(permission: core.Permission) -> mcp.http.Server fails { mcp.Error, mcp.http.Error } {
@@ -49,8 +53,10 @@ fn mcp_server(permission: core.Permission) -> mcp.http.Server fails { mcp.Error,
     mcp.http.Server.new(move config, mcp_tools.catalog(permission)?)?
 }
 
-fn new_hub(move store: core.Store, move change: mcp.http.Server, move read_only: mcp.http.Server) -> Hub {
-    Hub { store, change, read_only, limits: Map.new() }
+fn new_hub(move store: core.Store, move change: mcp.http.Server, move read_only: mcp.http.Server, move site: web.Web)
+    -> Hub
+{
+    Hub { store, change, read_only, limits: Map.new(), web: site }
 }
 
 fn problem(status: u16, message: str) -> http.Response {
@@ -202,21 +208,36 @@ fn serve_mcp(mut hub: Hub, req: http.Request) -> http.Response
     }
 }
 
+/// Whether the request is the website's: anything but `/mcp` and `/healthz`.
+fn for_website(req: http.Request) -> bool {
+    match (try std.text.from_utf8_slice(req.path())) {
+        .Ok(path) => path != "/mcp" && path != "/healthz"
+        .Err(_) => true
+    }
+}
+
 /// Plain HTTP only: Cloudflare handles `https`.
 layer App.Arivu(hub: view std.sync.Shared<std.sync.Mutex<Hub>>): http.App, http.HeadGate
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio }
 {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/healthz", ROUTE_HEALTH)?
         b.add(.Post, "/mcp", ROUTE_MCP_POST)?
         b.add(.Get, "/mcp", ROUTE_MCP_GET)?
         b.add(.Delete, "/mcp", ROUTE_MCP_DELETE)?
+        b.add(.Post, "/api/*rest", ROUTE_API_POST)?
+        b.add(.Put, "/api/*rest", ROUTE_API_PUT)?
     }
 
     fn check_head(req: http.Request) -> http.HeadVerdict {
-        // Unknown paths are answered at once, without reading a body.
-        if http.unmatched_response(req) is .Some(answer) { return .Reply(move answer) }
-        if req.route_id() == ROUTE_HEALTH {
+        // The website answers from the head when it can. `.None`: a body to read.
+        if for_website(req) {
+            let answer = std.sync.Shared.with_mutex(hub) { mut h => h.web.head(mut h.store, req) }
+            if answer is .Some(ready) { return .Reply(move ready) }
+        } else if http.unmatched_response(req) is .Some(answer) {
+            // Unknown methods are answered at once, without reading a body.
+            return .Reply(move answer)
+        } else if req.route_id() == ROUTE_HEALTH {
             if req.head.chunked || req.head.content_length > 0 {
                 return .Reply(problem(413, "The health check takes no body."))
             }
@@ -228,6 +249,7 @@ layer App.Arivu(hub: view std.sync.Shared<std.sync.Mutex<Hub>>): http.App, http.
     }
 
     fn handle(mut req: http.Request) -> http.Response {
+        if for_website(req) { return std.sync.Shared.with_mutex(hub) { mut h => h.web.handle(mut h.store, req) } }
         if http.unmatched_response(req) is .Some(answer) { return answer }
         if req.route_id() == ROUTE_HEALTH {
             return http.Response.json(200, Health { ok: true, version: VERSION.clone() })

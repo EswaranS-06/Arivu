@@ -455,18 +455,20 @@ test "tools: search takes Tamil and mixed case, puts titles first and skips Tras
         let _ = s.remove(core.Actor.Owner, core.Ref { id: gone.id, version: gone.version })?
         let tamil = works(mut s, "memory_search", r#"{"query":"மழை வரும்"}"#)
         assert tamil.said.starts_with("Found 1.") && tamil.data.contains("[id 1,")
-        let both = s.search_scan("rAiN", 8)?.hits
+        let both = s.search("rAiN", 8)?.hits
         assert both.len() == 2 && both[0].title == "Rain" && both[1].title == "Market notes"
-        assert s.search_scan("umbrella rain", 8)?.hits.len() == 1
-        assert s.search_scan("rain", 1)?.hits.len() == 1
-        assert s.search_scan("nothing like this", 8)?.hits.is_empty()
+        // Any word may match; the one with both comes first.
+        let any = s.search("umbrella rain", 8)?.hits
+        assert any.len() == 2 && any[0].title == "Market notes"
+        assert s.search("rain", 1)?.hits.len() == 1
+        assert s.search("nothing like this", 8)?.hits.is_empty()
         // No query lists the newest first.
-        let newest = s.search_scan("  ", 8)?.hits
+        let newest = s.search("  ", 8)?.hits
         assert newest.len() == 2 && newest[0].title == "Market notes"
         let padding = filled("word ", 200)
         padding.push("needle here")
         let _ = s.create(core.Actor.Owner, "Far", padding)?
-        let far = s.search_scan("needle", 8)?.hits
+        let far = s.search("needle", 8)?.hits
         assert far[0].snippet.contains("needle here") && far[0].snippet.len() < 400
         assert works(mut s, "memory_search", r#"{"query":"rain","limit":1}"#).said.starts_with("Showing 1; more match.")
         assert works(mut s, "memory_search", r#"{"query":"rain","limit":2}"#).said.starts_with("Found 2.")

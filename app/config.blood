@@ -3,12 +3,18 @@ namespace app
 
 const DEFAULT_BIND: str = "127.0.0.1:9010"
 const DEFAULT_STATE: str = "./state"
+const DEFAULT_SITE: str = "./web/site"
+/// The script that sends text to the model machine, and its settings.
+const DEFAULT_COMPACT_CMD: str = "./tools/model/send.sh"
+const DEFAULT_COMPACT_ENV: str = "./.env"
+/// The model file, from the state folder.
+const MODEL_NAME: str = "model/arivu-embed-v1.bin"
 
 /// An IPv4 address (host byte order) and a port.
 @derive(Copy, Eq, Show)
 struct Bind { addr: u32, port: u16 }
 
-struct Settings { bind: Bind, bind_text: str, state: str }
+struct Settings { bind: Bind, bind_text: str, state: str, site: str, https: bool, hosts: Vec<str>, model: str, compact_cmd: str, compact_env: str }
 
 /// A setting that cannot be used. `message` tells the owner what to change.
 struct BadSetting { message: str }
@@ -31,11 +37,33 @@ fn parse_bind(text: str) -> Bind fails { BadSetting } {
     Bind { addr, port: number.to_u16() }
 }
 
-/// Reads `ARIVU_BIND` and `ARIVU_STATE`, and creates the state folder if it is missing.
+/// `ARIVU_HOST`: the names the website answers to besides addresses and
+/// `localhost`, separated by commas.
+fn host_list(text: str) -> Vec<str> {
+    let hosts: Vec<str> = []
+    for part in text.split(",") {
+        let name = web.host_name(part)
+        if !name.is_empty() { hosts.push(move name) }
+    }
+    hosts
+}
+
+/// Reads `ARIVU_BIND`, `ARIVU_STATE`, `ARIVU_SITE`, `ARIVU_HTTPS`, `ARIVU_HOST`, `ARIVU_MODEL`, `ARIVU_COMPACT_CMD` and `ARIVU_COMPACT_ENV`, and creates the state folder if it is missing.
 fn load_settings() -> Settings needs { std.sys.Env, std.sys.Fs } fails { BadSetting } {
     let bind_text = std.sys.Env.var("ARIVU_BIND") ?? DEFAULT_BIND.clone()
     let bind = parse_bind(bind_text)?
-    Settings { bind, bind_text, state: load_state()? }
+    let site = std.sys.Env.var("ARIVU_SITE") ?? DEFAULT_SITE.clone()
+    let https = match std.sys.Env.var("ARIVU_HTTPS") ?? "" {
+        "" | "0" => false
+        "1" => true
+        _ => fail BadSetting { message: "ARIVU_HTTPS must be 1 (served over https) or 0." }
+    }
+    let hosts = host_list(std.sys.Env.var("ARIVU_HOST") ?? "")
+    let state = load_state()?
+    let model = std.sys.Env.var("ARIVU_MODEL") ?? std.path.join(state, MODEL_NAME)
+    let compact_cmd = std.sys.Env.var("ARIVU_COMPACT_CMD") ?? DEFAULT_COMPACT_CMD.clone()
+    let compact_env = std.sys.Env.var("ARIVU_COMPACT_ENV") ?? DEFAULT_COMPACT_ENV.clone()
+    Settings { bind, bind_text, state, site, https, hosts, model, compact_cmd, compact_env }
 }
 
 /// The key commands need only this, so a bad address does not stop them.

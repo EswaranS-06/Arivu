@@ -11,10 +11,11 @@ Usage:
   arivu key add NAME [--read-only]  make a key (shown once)
   arivu key list                 list the connections
   arivu key off ID               turn a key off
+  arivu password                 set the website password
   arivu stdio                    connect an AI that starts local programs
   arivu help
 
-Settings: ARIVU_BIND, ARIVU_STATE. For stdio: ARIVU_URL, ARIVU_KEY.
+Settings: ARIVU_BIND, ARIVU_STATE, ARIVU_SITE, ARIVU_HTTPS, ARIVU_HOST, ARIVU_MODEL, ARIVU_COMPACT_CMD, ARIVU_COMPACT_ENV. For stdio: ARIVU_URL, ARIVU_KEY.
 """
 
 enum Command {
@@ -24,6 +25,7 @@ enum Command {
     KeyAdd { name: str, permission: core.Permission },
     KeyList,
     KeyOff { id: i64 },
+    Password,
 }
 
 /// A command line that cannot be run. `message` says what to type instead.
@@ -41,6 +43,10 @@ fn parse_command(args: [str]) -> Command fails { BadCommand } {
             fail bad_command("stdio takes no arguments. Put the key in ARIVU_KEY: other users can see a command line.")
         }
         "key" => return parse_key_command(args)?
+        "password" => {
+            if args.len() == 1 { return .Password }
+            fail bad_command("password takes no arguments: it asks for the password, so no one else sees it.")
+        }
         _ => ()
     }
     fail bad_command("Unknown command. Run: arivu help")
@@ -154,6 +160,50 @@ fn run_key_command(state: str, command: Command) -> u8
         }
         _ => {
             std.sys.Stdio.eprintln("arivu: the key command failed.")
+            1u8
+        }
+    }
+}
+
+/// Asks twice on a terminal without showing what is typed; otherwise reads the
+/// first line of standard input.
+fn read_new_password() -> str needs { std.sys.Stdio, std.sys.Tty } fails { BadCommand, std.sys.IoError } {
+    let typed = if std.sys.Stdio.is_tty(0) {
+        let first = std.sys.Tty.prompt_no_echo("New password: ", web.MAX_PASSWORD_BYTES)?
+        let again = std.sys.Tty.prompt_no_echo("Same password again: ", web.MAX_PASSWORD_BYTES)?
+        if !std.crypto.ct_eq(first.view_of(), again.view_of()) { fail bad_command("The two passwords differ. Nothing was changed.") }
+        first
+    } else {
+        std.sys.Stdio.read_all_bytes(web.MAX_PASSWORD_BYTES + 3)?
+    }
+    let bytes = typed.view_of()
+    let end: u64 = 0
+    while end < bytes.len() && bytes[end] != '\n' && bytes[end] != '\r' { end += 1 }
+    let password = try { std.text.from_utf8_slice(bytes[0..end])? } catch {
+        std.Malformed { .. } => fail bad_command("The password is not valid text. Nothing was changed.")
+    }
+    password
+}
+
+fn set_password(state: str) -> u8
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Tty }
+{
+    try {
+        let password = read_new_password()?
+        if web.password_problem(password) is .Some(why) { fail bad_command(why) }
+        let record = web.hash_password(password, web.password_cost())?
+        let store = core.open_waiting(state, KEY_WAIT_MS)?
+        defer core.close(move store)
+        store.password_set(record)?
+        std.sys.Stdio.eprintln("The password is set. Every signed-in browser has been signed out.")
+        0u8
+    } catch {
+        BadCommand { message } => {
+            std.sys.Stdio.eprintln("arivu: $message")
+            1u8
+        }
+        _ => {
+            std.sys.Stdio.eprintln("arivu: the password was not changed.")
             1u8
         }
     }

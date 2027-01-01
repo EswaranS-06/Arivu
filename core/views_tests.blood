@@ -1,0 +1,183 @@
+namespace core
+
+test "views: the latest change and its author" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        let a = add(mut s, "A", "one")?
+        assert s.last_change(a.id)?.actor is .Owner
+        let b = s.append(bot(), a.id, .None, "two")?
+        let last = s.last_change(a.id)?
+        assert last.change == b.change
+        let .Connection { name, .. } = last.actor else { assert false; return }
+        assert name == "Claude"
+        assert code_of(try s.last_change(99)) == "not_found"
+    }
+}
+
+test "views: titles that start with the words come before titles that hold them" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        let _ = add(mut s, "Green tea", "")?
+        let _ = add(mut s, "Tea house", "")?
+        let _ = add(mut s, "Coffee", "")?
+        let gone = add(mut s, "Teapot", "")?
+        let _ = s.remove(ME, at(gone))?
+        let found = s.titles("TEA", 10)?
+        assert found.len() == 2 && found[0].title == "Tea house" && found[1].title == "Green tea"
+        assert s.titles("", 2)?.len() == 2
+    }
+}
+
+test "views: recent gives the start of a long text only" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        let text = ""
+        for i in 0..1000 { text.push("த") }
+        let _ = add(mut s, "A", text)?
+        let rows = s.recent(Page {})?
+        // 1600 bytes, less the character cut in two.
+        assert rows.len() == 1 && rows[0].head.len() == 1599
+    }
+}
+
+test "views: the graph has live memories and the links between them" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        let a = add(mut s, "A", "[[B]] [[a]] [[nothing]]")?
+        let b = add(mut s, "B", "[[A]]")?
+        let c = add(mut s, "C", "[[A]]")?
+        let _ = s.remove(ME, at(c))?
+        let graph = s.graph()?
+        assert graph.nodes.len() == 2
+        assert graph.edges.len() == 2
+        for edge in graph.edges {
+            assert edge == (a.id, b.id) || edge == (b.id, a.id)
+        }
+        assert s.trash_total()? == 1
+    }
+}
+
+test "views: can_undo follows what undo does, and a change lists five memories at most" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        let a = add(mut s, "A", "one")?
+        for i in 0..7 { let _ = add(mut s, "Linker $i", "[[A]]")? }
+        let renamed = s.rename(ME, at(a), "Z")?
+        let rows = s.change_rows(Page {})?
+        assert rows[0].id == renamed.change && rows[0].count == 8 && rows[0].memories.len() == 5
+        assert rows[0].can_undo
+        // The create of A is no longer the latest change to it.
+        assert !rows[8].can_undo
+        let _ = s.undo(ME, renamed.change)?
+        let after = s.change_rows(Page {})?
+        assert after[0].undoes == .Some(renamed.change) && after[0].can_undo
+        assert !after[1].can_undo && after[9].can_undo
+        for row in after {
+            if row.can_undo { continue }
+            let tried = code_of(try s.undo(ME, row.id))
+            assert tried == "changed_since"
+        }
+        let removed = s.remove(ME, Ref { id: a.id, version: s.read(a.id)?.version })?
+        let _ = s.purge(ME, a.id)?
+        let last = s.change_rows(Page {})?
+        assert last[0].kind is .Purge && !last[0].can_undo && last[0].count == 1 && last[0].memories.is_empty()
+        assert last[1].id == removed.change && !last[1].can_undo
+    }
+}
+
+test "views: history says what kind each change was" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        let a = add(mut s, "A", "one")?
+        let _ = s.append(ME, a.id, .None, "two")?
+        let history = s.history(a.id, Page {})?
+        assert history[0].kind is .Append && history[1].kind is .Create
+        assert s.read_version(a.id, 1)?.info.kind is .Create
+    }
+}
+
+test "owner: a new password ends sessions, and an unused session runs out" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        assert s.password_record()?.is_none()
+        assert !s.session_add("f1", "record")?
+        s.password_set("record")?
+        assert !s.session_add("f1", "older record")?
+        assert s.session_add("f1", "record")?
+        assert s.session_check("f1")? && !s.session_check("f2")?
+        s.password_set("another")?
+        assert !s.session_check("f1")?
+        assert s.session_add("f1", "another")?
+        s.session_remove("f1")?
+        assert !s.session_check("f1")?
+
+        assert s.session_add("f3", "another")?
+        let now = std.sys.Clock.wall().ns
+        // 29 days unused: still good, and the use is saved.
+        let _ = exec(mut s.db, "UPDATE session SET used = ?", [int(now - 29 * 86400000000000)])?
+        assert s.session_check("f3")?
+        assert (scalar(mut s.db, "SELECT used FROM session", [])? ?? 0) >= now
+        // Used ten minutes ago: nothing is written.
+        let _ = exec(mut s.db, "UPDATE session SET used = ?", [int(now - 600000000000)])?
+        assert s.session_check("f3")?
+        assert scalar(mut s.db, "SELECT used FROM session", [])? == .Some(now - 600000000000)
+        let _ = exec(mut s.db, "UPDATE session SET used = ?", [int(now - 31 * 86400000000000)])?
+        assert !s.session_check("f3")?
+    }
+}
+
+test "views: the start of a text goes on past a NUL, and an empty text is empty" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        let _ = add(mut s, "A", "one\0two")?
+        let _ = add(mut s, "B", "")?
+        let rows = s.recent(Page {})?
+        assert rows[0].head == "" && rows[1].head == "one\0two"
+        assert rows[1].head.len() == 7
+    }
+}
+
+test "search: words are counted once, and only the first sixteen different ones" {
+    assert search_words("tea TEA  tea cup").len() == 2
+    let query = ""
+    for i in 0..40 { query.push("w$i w$i ") }
+    let words = search_words(query)
+    assert words.len() == 16 && words[15] == "w15"
+}
+
+test "owner: the browser key is made once" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        assert s.browser_key()?.is_none()
+        assert s.browser_key_keep("first")? == "first"
+        assert s.browser_key_keep("second")? == "first"
+        assert (s.browser_key()? ?? "") == "first"
+    }
+}

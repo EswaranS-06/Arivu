@@ -5,6 +5,7 @@ Package {
     caps: [.Clock, .Fs, .Random, .Stdio]
     test_caps: [.Env]
     deps: [
+        Dep { name: "search", caps: [.Fs] }
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
     ]
 }

@@ -1,0 +1,91 @@
+/// What a request sends: query fields and a JSON object. Anything unknown is
+/// refused by name, never ignored.
+namespace web
+
+/// A request that cannot be used; `message` says why.
+struct Bad { message: str }
+
+fn bad(message: str) -> Bad { Bad { message: message.clone() } }
+
+struct Query { names: Vec<str>, values: Vec<str> }
+
+fn query_of(req: http.Request, allowed: Vec<str>) -> Query fails { Bad } {
+    let text = try { std.text.from_utf8_slice(req.query())? } catch { std.Malformed { .. } => fail bad("The address is not valid.") }
+    let out = Query { names: [], values: [] }
+    let at: u64 = 0
+    loop {
+        let found: Option<std.url.Param> = try { Option.Some(std.url.next_param(text, mut at)?) } catch {
+            NotFound { .. } => .None
+            std.Malformed { .. } => fail bad("The address is not valid.")
+        }
+        let .Some(field) = found else { break }
+        if !allowed.contains(field.key) { fail bad("Unknown field \"${field.key}\".") }
+        out.names.push(field.key.clone())
+        out.values.push(field.value.clone())
+    }
+    out
+}
+
+fn Query.text(q: Query, name: str) -> str {
+    for i in 0..q.names.len() {
+        if q.names[i] == name { return q.values[i].clone() }
+    }
+    ""
+}
+
+fn Query.number(q: Query, name: str, otherwise: u64) -> u64 fails { Bad } {
+    let text = q.text(name)
+    if text.is_empty() { return otherwise }
+    let number = try { std.num.parse_u64(text)? } catch { _ => fail bad("\"$name\" must be a whole number.") }
+    number
+}
+
+/// The body as a JSON object holding only `allowed` fields. No body is `{}`.
+fn object_of(req: http.Request, allowed: Vec<str>) -> std.json.Doc from { req } fails { Bad } {
+    let bytes = req.body_bytes()
+    let nothing: [u8] = "{}"
+    let parsed = try std.json.Doc.parse_bytes(if bytes.is_empty() { nothing } else { bytes })
+    let .Ok(doc) = move parsed else { fail bad("The request is not valid JSON.") }
+    let root = doc.root()
+    if !root.is_object() { fail bad("The request must be a JSON object.") }
+    let fields = root.fields()
+    while fields.next(root) is .Some(field) {
+        let key = field.key_str()
+        if !allowed.contains(key) { fail bad("Unknown field \"$key\".") }
+    }
+    doc
+}
+
+/// An explicit `null` counts as not given.
+fn opt_text(doc: std.json.Doc, name: str) -> Option<str> fails { Bad } {
+    let .Some(value) = doc.root().get(name) else { return .None }
+    if value.is_null() { return .None }
+    let .Some(text) = value.as_str() else { fail bad("\"$name\" must be text.") }
+    .Some(text)
+}
+
+fn need_text(doc: std.json.Doc, name: str) -> str fails { Bad } {
+    let .Some(text) = opt_text(doc, name)? else { fail bad("\"$name\" is missing.") }
+    text
+}
+
+fn need_number(doc: std.json.Doc, name: str) -> i64 fails { Bad } {
+    let .Some(value) = doc.root().get(name) else { fail bad("\"$name\" is missing.") }
+    let .Some(number) = value.as_i64() else { fail bad("\"$name\" must be a whole number.") }
+    number
+}
+
+fn need_flag(doc: std.json.Doc, name: str) -> bool fails { Bad } {
+    let .Some(value) = doc.root().get(name) else { fail bad("\"$name\" is missing.") }
+    let .Some(flag) = value.as_bool() else { fail bad("\"$name\" must be true or false.") }
+    flag
+}
+
+/// A memory, version, change or connection number in a path.
+fn id_of(text: str) -> Option<i64> {
+    if text.is_empty() || text.len() > 18 { return .None }
+    for i in 0..text.len() {
+        if text.byte(i) < '0' || text.byte(i) > '9' { return .None }
+    }
+    .Some(std.num.parse_i64(text) ?? 0)
+}

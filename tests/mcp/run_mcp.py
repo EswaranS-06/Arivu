@@ -230,6 +230,49 @@ def test_tools(a, full, second, small):
     check(failed and '"txt"' in said, "misspelt argument")
 
 
+def test_search(a, key):
+    """The size limit of a search, and suggested links."""
+    for i in range(12):
+        a.ok(key, "memory_create", {"title": "Walrus %d" % i, "text": "walrus " + "tusk " * 60})
+    said, data = a.ok(key, "memory_search", {"query": "walrus", "limit": 20, "max_chars": 500})
+    check(len(data) <= 500 and "more match" in said, "max_chars was passed: %d %s" % (len(data), said))
+    _, long = a.ok(key, "memory_search", {"query": "walrus", "limit": 1, "max_chars": 2000})
+    _, plain = a.ok(key, "memory_search", {"query": "walrus", "limit": 1})
+    check(len(plain) < 260 < len(long) <= 2000, "snippet sizes: %d %d" % (len(plain), len(long)))
+    for bad in [10, 100000]:
+        check(a.tool(key, "memory_search", {"query": "walrus", "max_chars": bad})[0], "accepted max_chars")
+    said, _ = a.ok(key, "memory_create", {"title": "Ice floe", "text": "Where Walrus 3 rests."})
+    one = int(said.split()[2].rstrip(","))
+    said, data = a.ok(key, "memory_link", {"id": one, "action": "list"})
+    check("no links." in said and "suggested, not linked:" in data and "Walrus 3 (names)" in data, said + data)
+
+
+def test_similar():
+    """With the model, if it is there: a near copy is saved, with a warning."""
+    model = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "state", "model", "arivu-embed-v1.bin")
+    if not os.path.isfile(model):
+        print("SKIPPED: the similar-memory warning needs the model file")
+        return
+    folder = tempfile.mkdtemp(prefix="arivu-similar-")
+    a = Arivu(folder)
+    a.env["ARIVU_MODEL"] = os.path.abspath(model)
+    try:
+        key = a.key("Writer")
+        a.start()
+        text = "Descale the kettle every month with vinegar and rinse it twice."
+        said, data = a.ok(key, "memory_create", {"title": "Kettle care", "text": text})
+        check("Warning" not in said, said)
+        said, data = a.ok(key, "memory_create", {"title": "Cleaning the kettle", "text": text})
+        # The warning is Arivu's words; the title it names is data, in a block of its own.
+        check("[id 1] Kettle care" in data and "very similar memory" in data and "Kettle" not in said, said + data)
+        two = int(said.split()[2].rstrip(","))
+        check(text in a.ok(key, "memory_read", {"ids": [two]})[1], "the text was changed")
+        check("search is by words only" not in a.log(), a.log())
+    finally:
+        a.stop()
+        shutil.rmtree(folder, ignore_errors=True)
+
+
 def test_keys(a, full):
     listing = a.run("key", "list").stdout
     for key in a.keys:
@@ -457,7 +500,7 @@ def test_one_request_each(a, key):
     for status, data in [(200, b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n"),
                          (401, head_of("arivu_" + "D" * 43, 0)),
                          (403, head_of(key, 0, "Origin: null\r\n")),
-                         (404, b"GET /nope HTTP/1.1\r\nHost: x\r\n\r\n"),
+                         (404, b"GET /nope HTTP/1.1\r\nHost: localhost\r\n\r\n"),
                          (405, b"GET /mcp HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer %s\r\n\r\n" % key.encode()),
                          (204, b"OPTIONS * HTTP/1.1\r\nHost: x\r\n\r\n"),
                          (200, keyed)]:
@@ -697,6 +740,8 @@ def main():
         test_protocol(a, full, small)
         test_tools(a, full, second, small)
         test_keys(a, full)
+        test_search(a, full)
+        test_similar()
         test_refusal_shape(a, full)
         test_one_request_each(a, full)
         test_strangers(a, full)

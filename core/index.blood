@@ -1,0 +1,301 @@
+/// The search index: the passages of every live memory, their words in FTS5 and
+/// their vectors. It is changed in the same transaction as the text.
+namespace core
+
+/// How many memories or passages one step of filling the index takes.
+const FILL_STEP: u64 = 200
+/// Passages read at once for the vectors, and the most that are held (38 MB).
+const VECTOR_BATCH: u64 = 20000
+const VECTOR_MOST: u64 = 150000
+
+const BUMP_STAMP: str = "INSERT INTO setting (name, value) VALUES ('index_stamp', '1') ON CONFLICT (name) DO UPDATE SET value = CAST(value AS INTEGER) + 1"
+
+/// Every vector in one flat list, and one for each memory: the mean of its
+/// passages. `stamp` says which state of the index it was read from.
+struct Vectors {
+    stamp: i64,
+    /// For each row of `flat`: its memory and passage.
+    memory: Vec<i64>,
+    passage: Vec<i64>,
+    flat: Vec<i8>,
+    /// For each row of `means`: its memory, in ascending order.
+    ids: Vec<i64>,
+    means: Vec<i8>,
+}
+
+fn no_vectors() -> Vectors {
+    Vectors { stamp: -1, memory: [], passage: [], flat: [], ids: [], means: [] }
+}
+
+fn unindex(mut db: bsqlite.Database, id: i64) needs { std.sys.Fs } fails { Error } {
+    let rows = query(mut db, "SELECT id FROM passage WHERE memory = ?", [int(id)])?
+    for r in 0..rows.len() {
+        let passage = col_int(rows, r, 0)?
+        let _ = exec(mut db, "DELETE FROM passage_words WHERE rowid = ?", [int(passage)])?
+        let _ = exec(mut db, "DELETE FROM pending WHERE id = ?", [int(passage)])?
+    }
+    let _ = exec(mut db, "DELETE FROM passage WHERE memory = ?", [int(id)])?
+}
+
+/// Adds the passages of a live memory. Their vectors are left `pending`.
+fn index_memory(mut db: bsqlite.Database, id: i64, title: str, text: str) needs { std.sys.Fs } fails { Error } {
+    let named = index_text(words_of(title).view_of())
+    let spans = passages_of(text)
+    for i in 0..spans.len() {
+        let _ = exec(
+            mut db,
+            "INSERT INTO passage (memory, version, start, stop) SELECT id, version, ?, ? FROM memory WHERE id = ?",
+            [int(spans[i].start.to_i64()), int(spans[i].end.to_i64()), int(id)],
+        )?
+        let passage = db.last_insert_rowid()
+        let body = index_text(words_of(text[spans[i].start..spans[i].end]).view_of())
+        let _ = exec(mut db, "INSERT INTO passage_words (rowid, title, body) VALUES (?, ?, ?)", [int(passage), txt(named), txt(body)])?
+        let _ = exec(mut db, "INSERT INTO pending (id) VALUES (?)", [int(passage)])?
+    }
+}
+
+/// The bytes `from..to` of `text`, moved back to whole characters and kept
+/// inside it.
+fn span_text(text: str, from: i64, to: i64) -> str {
+    let start = text.floor_char_boundary(std.num.min(std.num.max(from, 0i64).to_u64(), text.len()))
+    let end = text.floor_char_boundary(std.num.min(std.num.max(to, 0i64).to_u64(), text.len()))
+    if end <= start { return "" }
+    text[start..end].clone()
+}
+
+/// Whether the model can tell anything about `text`. It knows English: other
+/// scripts come out as single letters, so that unrelated Tamil notes look alike.
+/// They get no vector, and are found by their words.
+fn model_reads(text: str) -> bool {
+    let latin: u64 = 0
+    let other: u64 = 0
+    for c in text.chars() {
+        if !std.text.is_alphabetic(c) { continue }
+        let code: u32 = c
+        if code < 768 { latin += 1 } else { other += 1 }
+    }
+    latin >= other
+}
+
+fn vector_of(model: search.Model, text: str) -> Option<Vec<i8>> {
+    if !model_reads(text) { return .None }
+    let .Some(vector) = model.embed(text) else { return .None }
+    .Some(search.quantize(vector.view_of()))
+}
+
+fn blob_of(vector: [i8]) -> bsqlite.OwnedVal {
+    let bytes: Vec<u8> = Vec.with_capacity(vector.len())
+    for i in 0..vector.len() { bytes.push(vector[i].to_u8()) }
+    bsqlite.OwnedVal.blob(bytes.view_of())
+}
+
+/// Gives up to `most` waiting passages their vector, and returns how many it
+/// took. A text with no known word gets none.
+fn embed_pending(mut db: bsqlite.Database, model: search.Model, most: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+    let rows = query(
+        mut db,
+        "SELECT p.id, p.memory, p.start, p.stop FROM pending q JOIN passage p ON p.id = q.id ORDER BY q.id LIMIT ?",
+        [int(most.to_i64())],
+    )?
+    // The passages of one memory follow each other, so its text is read once.
+    let held: i64 = -1
+    let title = ""
+    let text = ""
+    for r in 0..rows.len() {
+        let passage = col_int(rows, r, 0)?
+        let memory = col_int(rows, r, 1)?
+        if memory != held {
+            let found = query(mut db, "SELECT title, text FROM memory WHERE id = ?", [int(memory)])?
+            if found.is_empty() { fail Error.Corrupt }
+            title = col_str(found, 0, 0)?
+            text = col_str(found, 0, 1)?
+            held = memory
+        }
+        let whole = title.clone()
+        whole.push("\n")
+        whole.push(span_text(text, col_int(rows, r, 2)?, col_int(rows, r, 3)?))
+        if vector_of(model, whole) is .Some(vector) {
+            let _ = exec(mut db, "UPDATE passage SET vec = ? WHERE id = ?", [blob_of(vector.view_of()), int(passage)])?
+        }
+        let _ = exec(mut db, "DELETE FROM pending WHERE id = ?", [int(passage)])?
+    }
+    rows.len()
+}
+
+fn embed_all(mut db: bsqlite.Database, model: search.Model) needs { std.sys.Fs } fails { Error } {
+    loop {
+        if embed_pending(mut db, model, FILL_STEP)? < FILL_STEP { break }
+    }
+}
+
+/// One write: `body`, then the vectors of the passages it added, in one
+/// transaction. Call it with the two fields of the `Store`.
+fn write<T>(mut db: bsqlite.Database, model: Option<search.Model>, body: |mut bsqlite.Database| -> T from { body } fails E)
+    -> T from { body }
+    needs { std.sys.Fs }
+    fails { Error, E }
+{
+    // As `in_transaction`, which cannot be nested around a borrowed model.
+    run(mut db, "BEGIN IMMEDIATE")?
+    let done = false
+    defer {
+        if !done && db.is_in_transaction() { roll_back(mut db) }
+    }
+    let value = body(mut db)?
+    if model is .Some(found) { embed_all(mut db, found)? }
+    run(mut db, BUMP_STAMP)?
+    run(mut db, "COMMIT")?
+    done = true
+    value
+}
+
+/// Memories whose passages do not match their text: not indexed yet, or changed
+/// by an earlier Arivu that was still running when the file was upgraded.
+fn stale_memories(mut db: bsqlite.Database) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<i64> = []
+    for sql in [
+        "SELECT m.id FROM memory m LEFT JOIN passage p ON p.memory = m.id AND p.version = m.version WHERE m.trashed IS NULL AND p.id IS NULL",
+        "SELECT DISTINCT p.memory FROM passage p LEFT JOIN memory m ON m.id = p.memory AND m.trashed IS NULL WHERE m.id IS NULL",
+    ] {
+        let rows = query(mut db, sql, [])?
+        for r in 0..rows.len() { out.push(col_int(rows, r, 0)?) }
+    }
+    out
+}
+
+/// Brings the index up to date when a file is opened, a step at a time. A file
+/// that needs nothing is only read.
+fn index_stale(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Error } {
+    let stale = in_transaction(mut db, "BEGIN") { mut tx => stale_memories(mut tx)? }?
+    let at: u64 = 0
+    while at < stale.len() {
+        let end = std.num.min(at + FILL_STEP, stale.len())
+        in_transaction(mut db, "BEGIN IMMEDIATE") { mut tx =>
+            for i in at..end {
+                let id = stale[i]
+                // Read again under the lock: it may have changed meanwhile.
+                unindex(mut tx, id)?
+                let found = query(mut tx, "SELECT title, text FROM memory WHERE id = ? AND trashed IS NULL", [int(id)])?
+                if !found.is_empty() { index_memory(mut tx, id, col_str(found, 0, 0)?, col_str(found, 0, 1)?)? }
+            }
+            run(mut tx, BUMP_STAMP)?
+        }?
+        at = end
+    }
+}
+
+/// Searches by meaning too from now on. Vectors of another model are thrown
+/// away, and missing ones are made, a step at a time. Returns how many passages
+/// were given a vector.
+pub fn Store.use_model(mut s: Store, move model: search.Model) -> u64
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    s.heal()?
+    let stamp = model.stamp()
+    in_transaction(mut s.db, "BEGIN IMMEDIATE") { mut db =>
+        let held = stored_setting(mut db, "model")?
+        if held != .Some(stamp.clone()) {
+            run(mut db, "UPDATE passage SET vec = NULL")?
+            run(mut db, "DELETE FROM pending")?
+            run(mut db, "INSERT INTO pending (id) SELECT id FROM passage")?
+            let _ = exec(mut db, "INSERT OR REPLACE INTO setting (name, value) VALUES ('model', ?)", [txt(stamp)])?
+            run(mut db, BUMP_STAMP)?
+        }
+    }?
+    let done: u64 = 0
+    loop {
+        let step = in_transaction(mut s.db, "BEGIN IMMEDIATE") { mut db =>
+            let step = embed_pending(mut db, model, FILL_STEP)?
+            if step > 0 { run(mut db, BUMP_STAMP)? }
+            step
+        }?
+        done += step
+        if step < FILL_STEP { break }
+    }
+    s.model = .Some(move model)
+    done
+}
+
+/// Adds the mean of `sum` as the vector of memory `id`.
+fn add_mean(mut v: Vectors, id: i64, sum: [i32]) {
+    let mean: Vec<f32> = Vec.with_capacity(sum.len())
+    for i in 0..sum.len() { mean.push(sum[i].to_f32()) }
+    let small = search.quantize(mean.view_of())
+    v.ids.push(id)
+    for i in 0..small.len() { v.means.push(small[i]) }
+}
+
+/// Reads the vectors `batch` passages at a time, as one answer may not pass
+/// `bsqlite`'s 128 MiB cap. Only the `most` newest passages are held.
+fn load_vectors(mut db: bsqlite.Database, stamp: i64, batch: u64, most: u64) -> Vectors
+    needs { std.sys.Fs }
+    fails { Error }
+{
+    let v = no_vectors()
+    v.stamp = stamp
+    let dim = search.DIM
+    let after = scalar(mut db, "SELECT id FROM passage ORDER BY id DESC LIMIT 1 OFFSET ?", [int(most.to_i64())])? ?? 0
+    // For each memory its place in `sums`, where its passages are added up.
+    let place: Map<i64, u64> = Map.new()
+    let seen: Vec<i64> = []
+    let sums: Vec<i32> = []
+    loop {
+        let rows = query(
+            mut db,
+            "SELECT memory, id, vec FROM passage WHERE id > ? ORDER BY id LIMIT ?",
+            [int(after), int(batch.to_i64())],
+        )?
+        for r in 0..rows.len() {
+            after = col_int(rows, r, 1)?
+            let .Some(cell) = rows.cell(r, 2) else { fail Error.Corrupt }
+            if cell.is_null() { continue }
+            let .Some(bytes) = cell.as_blob() else { fail Error.Corrupt }
+            if bytes.len() != dim { fail Error.Corrupt }
+            let memory = col_int(rows, r, 0)?
+            let at = place.lookup(memory) ?? seen.len()
+            if at == seen.len() {
+                place.insert(memory, at)
+                seen.push(memory)
+                for _ in 0..dim { sums.push(0) }
+            }
+            v.memory.push(memory)
+            v.passage.push(after)
+            for i in 0..dim {
+                let x = bytes[i].to_i8()
+                v.flat.push(x)
+                sums[at * dim + i] = sums[at * dim + i] + x.to_i32()
+            }
+        }
+        if rows.len() < batch { break }
+    }
+    seen.sort()
+    for i in 0..seen.len() {
+        let at = place.lookup(seen[i]) ?? 0
+        add_mean(mut v, seen[i], sums.view_of()[at * dim..(at + 1) * dim])
+    }
+    v
+}
+
+/// The vectors of the index as it is at `stamp`. If they cannot be read there
+/// are none, so that search still works, by words.
+fn Store.reload_vectors(mut s: Store, stamp: i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    // The old list is let go first, so the two are never both held.
+    s.vectors = no_vectors()
+    let loaded = try { in_transaction(mut s.db, "BEGIN") { mut db => load_vectors(mut db, stamp, VECTOR_BATCH, VECTOR_MOST)? }? }
+    match move loaded {
+        .Ok(found) => s.vectors = found
+        .Err(e) => {
+            // A busy file is tried again; anything else waits for a change.
+            if !(e is .Busy) { s.vectors.stamp = stamp }
+            s.heal()?
+        }
+    }
+}
+
+/// Reads the vectors again if the index has changed, in this process or another.
+fn Store.refresh_vectors(mut s: Store) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    if s.model.is_none() { return }
+    let stamp = scalar(mut s.db, "SELECT CAST(value AS INTEGER) FROM setting WHERE name = 'index_stamp'", [])? ?? 0
+    if stamp != s.vectors.stamp { s.reload_vectors(stamp)? }
+}

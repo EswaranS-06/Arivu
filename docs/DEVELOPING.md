@@ -19,7 +19,7 @@ Blood is newer than most AI models and most tutorials. Do not write it from memo
 | `auth/` | Makes keys and their fingerprints |
 | `core/` | Memories, versions, links, merge, Trash, undo and the database. No web code |
 | `mcp_tools/` | The ten tools that AIs call, their descriptions and their error messages |
-| `search/` | The small language model for search by meaning. Tested, but not connected yet |
+| `search/` | The small language model for search by meaning |
 | `tools/` | Makes the model file. Used once |
 | `tests/` | Whole-program tests and made-up test memories |
 | `spikes/` | Stop tests: they kill the program while it saves, and check that nothing is lost |
@@ -45,7 +45,7 @@ One request is handled at a time.
    ./check.sh
    ```
 
-   This runs the compiler's check, the style check, all Blood tests, the check of the test data, and a test of the real program through MCP. A warning about a missing model file is fine.
+   This runs the compiler's check, the style check, all Blood tests, the check of the test data, tests of the real program through MCP and the website, and the search quality check on the sample memories. Without the model file the quality check says `SKIPPED`, which is fine. `python3 -I tests/quality/run_quality.py BINARY --speed` also times 5,000 memories.
 
 3. Try it beside your real Arivu, with its own port and its own empty folder:
 

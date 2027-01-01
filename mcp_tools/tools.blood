@@ -4,6 +4,11 @@ namespace mcp_tools
 const MAX_QUERY_BYTES: u64 = 500
 const MAX_READ: u64 = 10
 const CHANGES_SHOWN: u64 = 10
+const SEARCH_MIN: i64 = 200
+const SEARCH_MAX: i64 = 20000
+/// About what one search entry takes besides its passage.
+const ENTRY_BYTES: u64 = 80
+const SNIPPET_LEAST: u64 = 60
 const TOUCHED_SHOWN: u64 = 5
 
 /// Who is calling: the connection's own id, name and permission.
@@ -94,24 +99,41 @@ fn search(mut store: core.Store, args: std.json.DocNode) -> mcp.Tool.Result
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
     fails { Refused, core.Error }
 {
-    only(args, ["query", "limit"], "memory_search")?
+    only(args, ["query", "limit", "max_chars"], "memory_search")?
     let wanted = opt_str(args, "query")? ?? ""
     if wanted.len() > MAX_QUERY_BYTES { fail refuse("\"query\" is too long. Use a few words.") }
     let limit = opt_int(args, "limit")? ?? 8
     if limit < 1 || limit > 20 { fail refuse("\"limit\" must be from 1 to 20.") }
-    let found = store.search_scan(wanted, limit.to_u64())?
+    let size = opt_int(args, "max_chars")?
+    if size is .Some(most) && (most < SEARCH_MIN || most > SEARCH_MAX) { fail refuse("\"max_chars\" must be from $SEARCH_MIN to $SEARCH_MAX.") }
+    // A larger size gives longer passages, a smaller one shorter or fewer.
+    let snippet = match size {
+        .Some(most) => std.num.clamp(most.to_u64() / limit.to_u64(), SNIPPET_LEAST + ENTRY_BYTES, 1500u64) - ENTRY_BYTES
+        .None => core.SNIPPET_CHARS
+    }
+    let found = store.search(wanted, limit.to_u64(), snippet)?
     let hits = found.hits.view_of()
     if hits.is_empty() {
         let none: Vec<str> = ["No memory matches. Try fewer or other words."]
         return ok(none)
     }
     let data = ""
+    let shown: u64 = 0
     for i in 0..hits.len() {
         // Titles hold no line breaks and snippets have none left, so a memory
         // cannot pretend to be another entry.
-        data.push("[id ${hits[i].id}, version ${hits[i].version}] ${hits[i].title}\n  ${hits[i].snippet}\n")
+        let entry = "[id ${hits[i].id}, version ${hits[i].version}] ${hits[i].title}\n  ${hits[i].snippet}\n"
+        if size is .Some(most) && data.len() + entry.len() > most.to_u64() {
+            // The best one is always given, cut if it must be.
+            if shown > 0 { break }
+            let short = cut(entry, most.to_u64())
+            short.push("\n")
+            entry = short
+        }
+        data.push(entry)
+        shown += 1
     }
-    let count = if found.more { "Showing ${hits.len()}; more match." } else { "Found ${hits.len()}." }
+    let count = if found.more || shown < hits.len() { "Showing $shown; more match." } else { "Found $shown." }
     ok_data("$count Use memory_read for the full text.", data)
 }
 
@@ -231,7 +253,16 @@ fn create(mut store: core.Store, actor: core.Actor, args: std.json.DocNode) -> m
     let title = need_str(args, "title")?
     let text = need_str(args, "text")?
     let done = store.create(actor, title, text)?
-    saved(mut store, "Created", done)
+    let reply = saved(mut store, "Created", done)
+    // A warning only: the memory is saved as it was sent, whatever this finds.
+    match (try store.very_similar(done.id)) {
+        .Ok(.Some(other)) => {
+            reply.content.push(.Text { text: "Warning: a very similar memory already exists. Read it with memory_read; if both say the same, join them with memory_merge. $DATA_NOTE" })
+            reply.content.push(.Text { text: "[id ${other.id}] ${short_title(other.title)}" })
+        }
+        .Ok(.None) | .Err(_) => ()
+    }
+    reply
 }
 
 fn ref_of(args: std.json.DocNode) -> core.Ref fails { Refused } {
@@ -300,13 +331,34 @@ fn link(mut store: core.Store, actor: core.Actor, args: std.json.DocNode) -> mcp
             let memory = store.read(id)?
             let links = store.links_of(id, skip, LINKS_SHOWN)?
             let found = links_text(links, LINKS_BYTES, skip)
+            // Suggestions come with the first page only. Failing to find them
+            // must not hide the links.
+            let suggested = ""
+            if from == 0 {
+                match (try store.related(id)) {
+                    .Ok(near) => {
+                        if !near.is_empty() { suggested.push("\nsuggested, not linked:") }
+                        for i in 0..near.len() {
+                            suggested.push(" [id ${near[i].id}] ${short_title(near[i].title)} (${near[i].why.name()});")
+                        }
+                    }
+                    .Err(_) => ()
+                }
+            }
             if found.text.is_empty() {
                 let more = if from > 0 { "no more links." } else { "no links." }
-                let none: Vec<str> = ["id $id, version ${memory.version}: $more"]
-                ok(none)
+                if suggested.is_empty() {
+                    let none: Vec<str> = ["id $id, version ${memory.version}: $more"]
+                    ok(none)
+                } else {
+                    let data = "title: ${memory.title}"
+                    data.push(suggested)
+                    ok_data("id $id, version ${memory.version}: $more", data)
+                }
             } else {
                 let data = "title: ${memory.title}"
                 data.push(found.text)
+                data.push(suggested)
                 ok_data("Links of id $id, version ${memory.version}.${links_note(found.left_out, skip + found.shown)}", data)
             }
         }

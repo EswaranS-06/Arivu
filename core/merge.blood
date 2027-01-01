@@ -36,7 +36,7 @@ pub fn Store.merge(mut s: Store, actor: Actor, target: Ref, sources: [Ref], titl
         if !listed.insert(sources[i].id) { fail Error.BadMerge }
     }
     s.heal()?
-    in_transaction(mut s.db, "BEGIN IMMEDIATE") { mut db =>
+    write(mut s.db, s.model) { mut db =>
         let first = expect_live(mut db, target.id, .Some(target.version))?
         let members: Vec<i64> = [target.id]
         let originals: Vec<str> = [first.state.text.clone()]

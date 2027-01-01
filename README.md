@@ -28,8 +28,8 @@ Arivu is young. This is what you can expect today:
 | Save, read, change, link, merge, remove and undo notes through an AI app | Works |
 | Coding agents and other apps that can send a key (Claude Code, Codex, OpenCode and more) | Connection steps are written. The official MCP libraries pass our tests |
 | Search by words | Works |
-| Search by meaning, and suggested links | Not built yet |
-| Website to read and edit your notes | Not built yet. For now you use Arivu through your AI apps |
+| Search by meaning, and suggested links | Works, once you [make the model file](docs/INSTALL.md#search-by-meaning) |
+| [Website](docs/WEBSITE.md) to read, edit and map your notes | Works, on your own computer or private network |
 | ChatGPT and other web chatbots | Not built yet |
 | Starting by itself after a reboot, automatic backups | Not built yet. [Make backups by hand](docs/BACKUP.md) |
 
@@ -135,6 +135,10 @@ Then start a **new** chat, or open a **different** AI app that you connected, an
 
 If it answers "Tuesday at 7", your AIs now share a memory. [Using Arivu](docs/USING.md) has more examples, and explains links, merging and undo.
 
+## Open the website
+
+Set a password once with `./run.sh password`, then open `http://127.0.0.1:9010` in your browser. [The website guide](docs/WEBSITE.md) has the rest.
+
 ## Commands
 
 Run these in the Arivu folder.
@@ -147,6 +151,7 @@ Run these in the Arivu folder.
 | `./run.sh key list` | Lists your keys: number, name, on or off, last used |
 | `./run.sh key off 2` | Turns off key number 2. Works at once |
 | `./run.sh stdio` | For AI apps that can only start local programs. [How to use it](docs/CONNECT.md#3-apps-that-only-start-local-programs) |
+| `./run.sh password` | Sets the password for the website |
 | `./run.sh help` | Shows all commands |
 
 Check that the server is running:
@@ -159,12 +164,15 @@ It answers `{"ok":true,"version":"0.1.0"}`.
 
 ## Settings
 
-Arivu needs no settings. You can change two things by putting them in front of the command:
+Arivu needs no settings. You can change these things by putting them in front of the command:
 
 | Setting | Meaning | Normal value |
 |---|---|---|
 | `ARIVU_BIND` | The address and port Arivu listens on | `127.0.0.1:9010` (this computer only) |
 | `ARIVU_STATE` | The folder that holds your memories | `state`, inside the Arivu folder |
+| `ARIVU_MODEL` | The [model file](docs/INSTALL.md#search-by-meaning) for search by meaning | `model/arivu-embed-v1.bin` in that folder |
+| `ARIVU_COMPACT_CMD` | The script that [Compact](docs/WEBSITE.md#compact) runs | `./tools/model/send.sh` |
+| `ARIVU_COMPACT_ENV` | The file that names the model machine | `./.env` |
 
 For example, to use port 9020:
 
@@ -188,6 +196,7 @@ To reach Arivu from your other computers, see [Use it from other computers](docs
 | Install on another system, keep it running, update, or uninstall | [Installing in detail](docs/INSTALL.md) |
 | Connect an AI app | [Connecting AI apps](docs/CONNECT.md) |
 | Learn what to say to my AI, and how links, merge and undo work | [Using Arivu](docs/USING.md) |
+| Read and edit my memories in the browser | [The website](docs/WEBSITE.md) |
 | Back up, restore, or move to another computer | [Backup and restore](docs/BACKUP.md) |
 | Fix a problem | [Troubleshooting](docs/TROUBLESHOOTING.md) |
 | Change the code | [For developers](docs/DEVELOPING.md) |

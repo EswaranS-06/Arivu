@@ -16,8 +16,8 @@ fn tools_for(permission: core.Permission) -> Vec<mcp.Tool> fails { mcp.Error } {
     let tools: Vec<mcp.Tool> = []
     tools.push(tool(
         "memory_search",
-        "Find memories containing all the query words. No query lists the newest.",
-        r#"{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer","maximum":20}}}"#,
+        "Find memories by words and meaning, best first. No query lists the newest. max_chars: size of the results.",
+        r#"{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer","maximum":20},"max_chars":{"type":"integer","minimum":200,"maximum":20000}}}"#,
         true,
     )?)
     tools.push(tool(
@@ -53,14 +53,14 @@ fn tools_for(permission: core.Permission) -> Vec<mcp.Tool> fails { mcp.Error } {
     if change {
         tools.push(tool(
             "memory_link",
-            "List a memory's links, or add or remove one to a title. remove needs version. from: list past the first 50.",
+            "List a memory's links and suggested ones, or add or remove a link to a title. remove needs version. from: list past the first 50.",
             r#"{"type":"object","properties":{"id":{"type":"integer"},"action":{"type":"string","enum":["list","add","remove"]},"title":{"type":"string"},"version":{"type":"integer"},"from":{"type":"integer"}},"required":["id","action"]}"#,
             true,
         )?)
     } else {
         tools.push(tool(
             "memory_link",
-            "List a memory's links. from: list past the first 50.",
+            "List a memory's links and suggested ones. from: list past the first 50.",
             r#"{"type":"object","properties":{"id":{"type":"integer"},"action":{"type":"string","enum":["list"]},"from":{"type":"integer"}},"required":["id","action"]}"#,
             true,
         )?)

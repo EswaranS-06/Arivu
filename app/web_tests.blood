@@ -1,0 +1,140 @@
+/// The website over HTTP: who may call it. Field by field checks are in
+/// `tests/web/run_web.py`.
+namespace app
+
+/// A hub with a password set. The test cost keeps hashing quick.
+fn web_hub(dir: str, https: bool) -> std.sync.Shared<std.sync.Mutex<Hub>>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { core.Error, mcp.Error, mcp.http.Error, std.os.Errno, std.crypto.Argon2Error }
+{
+    let change = mcp_server(.Change)?
+    let read_only = mcp_server(.ReadOnly)?
+    let record = web.hash_password("correct horse", web.Cost { mem_kib: 64u32, iterations: 1u32 })?
+    {
+        let first = core.open(dir)?
+        defer core.close(move first)
+        first.password_set(record)?
+    }
+    let store = core.open(dir)?
+    std.sync.Shared.new_mutex(new_hub(move store, move change, move read_only, web.Web.new(web.Site.empty(), https, ["arivu.test"])))
+}
+
+/// A change as Arivu's own page sends it.
+fn own_post(path: str, body: str) -> http.TestReq {
+    http.TestReq.post(path).header("X-Arivu", "1").body_text(body)
+}
+
+fn sign_in() -> str needs { http.App, http.HeadGate } {
+    let reply = http.call_gated(own_post("/api/login", "{\"password\":\"correct horse\"}"), http.Config {})
+    assert reply.status == 200
+    let cookie = (reply.header("set-cookie") ?? "").to_owned()
+    assert cookie.starts_with("arivu_session=") && cookie.contains("; HttpOnly") && cookie.contains("; SameSite=Strict")
+    assert cookie.contains("; Path=/")
+    cookie.split(";")[0].clone()
+}
+
+test "web: every data route but session and login needs a session" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("arivu-web-")?
+        defer { temp.close() ?? () }
+        let hub = web_hub(temp.path(), false)?
+        defer close_hub(move hub)
+        provide { App.Arivu(hub) } {
+            for path in ["/api/memories", "/api/titles", "/api/memories/1", "/api/find?title=a", "/api/memories/1/history",
+                "/api/memories/1/versions/1", "/api/changes", "/api/trash", "/api/graph", "/api/connections", "/api/nothing"] {
+                let (status, body) = send(http.TestReq.get(path))
+                assert status == 401 && body.contains("signed_out")
+            }
+            for path in ["/api/logout", "/api/memories", "/api/memories/1/remove", "/api/memories/1/restore",
+                "/api/memories/1/purge", "/api/changes/1/undo", "/api/trash/empty", "/api/connections", "/api/connections/1/off"] {
+                let (status, _) = send(own_post(path, "{}"))
+                assert status == 401
+                let (bare, body) = send(http.TestReq.post(path).body_text("{}"))
+                assert bare == 403 && body.contains("forbidden")
+                let (foreign, _) = send(own_post(path, "{}").header("Origin", "http://evil.example"))
+                assert foreign == 403
+            }
+            let (status, _) = send(http.TestReq.put("/api/memories/1").header("X-Arivu", "1").body_text("{}"))
+            assert status == 401
+            let (state, body) = send(http.TestReq.get("/api/session"))
+            assert state == 200 && body == "{\"signed_in\":false,\"password_set\":true}"
+        }
+    }
+}
+
+test "web: signing in, an Origin that matches, signing out and a Secure cookie" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("arivu-web-")?
+        defer { temp.close() ?? () }
+        let hub = web_hub(temp.path(), true)?
+        defer close_hub(move hub)
+        provide { App.Arivu(hub) } {
+            let cookie = sign_in()
+            let (made, _) = send(own_post("/api/memories", "{\"title\":\"A\",\"text\":\"b\"}")
+                .header("Cookie", cookie).host("arivu.test:9010").header("Origin", "http://arivu.test:9010"))
+            assert made == 200
+            let reply = http.call_gated(http.TestReq.get("/api/memories/1").header("Cookie", cookie), http.Config {})
+            assert reply.status == 200 && (reply.header("cache-control") ?? "") == "no-store"
+            assert (reply.header("content-security-policy") ?? "").contains("default-src 'none'")
+            let out = http.call_gated(own_post("/api/logout", "").header("Cookie", cookie), http.Config {})
+            assert out.status == 200 && (out.header("set-cookie") ?? "").contains("; Secure")
+            let (after, _) = send(http.TestReq.get("/api/graph").header("Cookie", cookie))
+            assert after == 401
+        }
+        std.sync.Shared.with_mutex(hub) { mut h =>
+            let changes = h.store.change_rows(core.Page {})?
+            assert changes[0].actor is .Owner
+        }
+    }
+}
+
+test "web: after five wrong passwords even the right one has to wait" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("arivu-web-")?
+        defer { temp.close() ?? () }
+        let hub = web_hub(temp.path(), false)?
+        defer close_hub(move hub)
+        provide { App.Arivu(hub) } {
+            for i in 0..5 {
+                let (status, body) = send(own_post("/api/login", "{\"password\":\"guess\"}"))
+                assert status == 401 && body.contains("wrong_password")
+            }
+            let (status, body) = send(own_post("/api/login", "{\"password\":\"correct horse\"}"))
+            assert status == 429 && body.contains("\"code\":\"wait\"") && body.contains("\"seconds\":2")
+        }
+        std.sync.Shared.with_mutex(hub) { mut h => assert h.web.guards.anyone.failures == 5 }
+    }
+}
+
+test "web: only /api/session by GET and /api/login by POST are open, and only known names are answered" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("arivu-web-")?
+        defer { temp.close() ?? () }
+        let hub = web_hub(temp.path(), false)?
+        defer close_hub(move hub)
+        provide { App.Arivu(hub) } {
+            for path in ["/api/session", "/api/login"] {
+                let (put, _) = send(http.TestReq.put(path).header("X-Arivu", "1").body_text("x"))
+                let (patch, _) = send(http.TestReq.patch(path).header("X-Arivu", "1").body_text("x"))
+                assert put == 401 && patch == 401
+            }
+            let (post, _) = send(own_post("/api/session", "x"))
+            assert post == 401
+            for host in ["evil.example", "localhost.evil.example", "evil.example:9010", "127.0.0.1.evil.example"] {
+                let (api, body) = send(http.TestReq.get("/api/session").host(host))
+                assert api == 403 && body.contains("ARIVU_HOST")
+                let (page, text) = send(http.TestReq.get("/").host(host))
+                assert page == 403 && text.contains("ARIVU_HOST")
+                let (signing, _) = send(own_post("/api/login", "{}").host(host))
+                assert signing == 403
+                let (health, _) = send(http.TestReq.get("/healthz").host(host))
+                let (tools, _) = send(http.TestReq.post("/mcp").host(host).body_text("{}"))
+                assert health == 200 && tools == 401
+            }
+            for host in ["127.0.0.1:9010", "100.64.1.2", "[::1]:9010", "LocalHost", "arivu.test.:9010"] {
+                let (api, _) = send(http.TestReq.get("/api/session").host(host))
+                assert api == 200
+            }
+        }
+    }
+}

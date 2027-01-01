@@ -16,6 +16,13 @@ fn bulk(mut s: Store, count: u64, text: str) needs { std.sys.Fs } fails { Error 
     run(mut s.db, "COMMIT")?
 }
 
+/// Indexes a memory that was written straight into the table.
+fn indexed(mut s: Store, id: i64) needs { std.sys.Fs } fails { Error } {
+    let current = load(mut s.db, id)?
+    unindex(mut s.db, id)?
+    index_memory(mut s.db, id, current.state.title, current.state.text)?
+}
+
 test "limits: search works past 128 MiB of live text" {
     provide { std.sys.Host } {
         let dir = temp_dir()?
@@ -25,10 +32,12 @@ test "limits: search works past 128 MiB of live text" {
         let big = std.text.join(Vec.filled(MAX_TEXT_BYTES / 16, "filler filler..."), "")
         bulk(mut s, 132, big)?
         let _ = exec(mut s.db, "UPDATE memory SET text = 'the needle' WHERE id = 1", [])?
-        let found = s.search_scan("needle", 8)?
+        // Only this one is indexed: the rest are just a great deal of text.
+        indexed(mut s, 1)?
+        let found = s.search("needle", 8)?
         assert found.hits.len() == 1 && !found.more
         assert found.hits[0].id == 1
-        let newest = s.search_scan("", 8)?
+        let newest = s.search("", 8)?
         assert newest.hits.len() == 8 && newest.more
         assert newest.hits[0].id == 132
     }
@@ -42,13 +51,14 @@ test "limits: search says when more matched than it returns" {
         defer close(move s)
         bulk(mut s, 3, "common words")?
         let _ = exec(mut s.db, "UPDATE memory SET title = 'common' WHERE id = 1", [])?
-        let two = s.search_scan("common", 2)?
+        for id in 1..4u64 { indexed(mut s, id.to_i64())? }
+        let two = s.search("common", 2)?
         assert two.hits.len() == 2 && two.more
         // A title match comes first although it is the oldest.
         assert two.hits[0].id == 1 && two.hits[1].id == 3
-        assert !s.search_scan("common", 3)?.more
-        assert !s.search_scan("", 3)?.more
-        assert s.search_scan("", 2)?.more
+        assert !s.search("common", 3)?.more
+        assert !s.search("", 3)?.more
+        assert s.search("", 2)?.more
     }
 }
 
@@ -170,7 +180,12 @@ test "limits: open_waiting waits for a lock as long as it was told to" {
         defer close(move writer)
         // An older version number makes the next open want the write lock.
         run(mut writer.db, "PRAGMA user_version = 1")?
+        run(mut writer.db, "DROP TABLE passage_words")?
+        run(mut writer.db, "DROP TABLE passage")?
+        run(mut writer.db, "DROP TABLE pending")?
         run(mut writer.db, "DROP TABLE connection")?
+        run(mut writer.db, "DROP TABLE setting")?
+        run(mut writer.db, "DROP TABLE session")?
         run(mut writer.db, "BEGIN IMMEDIATE")?
         let timer = std.time.Timer.start()
         assert code_of(try opening(dir, 2500)) == "busy"

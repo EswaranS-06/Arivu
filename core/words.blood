@@ -1,0 +1,130 @@
+/// Text to the words that are indexed and searched. The splitting is ours, so
+/// that the FTS5 tokenizer only ever sees words it cannot cut: a Tamil vowel
+/// sign is a separator to `unicode61`, which would break every word.
+namespace core
+
+/// Only this many different words of a query count.
+const MAX_WORDS: u64 = 16
+
+/// Common English words, which say nothing about what is wanted.
+const STOP_WORDS: str = " a an and are as at be been but by can did do does for from had has have how i if in into is it its me my of on or our s should so t than that the their them then there these they this to was we were what when where which who whom why will with would you your "
+
+/// Case folding as for titles, with a quick path for ASCII, which is most text.
+fn fold_text(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let at: u64 = 0
+    while at < text.len() {
+        let b = text.byte(at)
+        if b < 128 {
+            out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+            at += 1
+        } else {
+            let found = std.text.decode_char(text, at)
+            let one = ""
+            std.text.push_char(mut one, std.text.fold_char(found.c))
+            out.push_str(one)
+            at += found.len
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Punctuation, symbols and spaces beyond ASCII. Everything else, combining
+/// marks included, is part of a word.
+fn separates(code: u32) -> bool {
+    (code >= 128 && code <= 191 && code != 170 && code != 181 && code != 186) ||
+        code == 215 || code == 247 || code == 2404 || code == 2405 || code == 5760 ||
+        (code >= 8192 && code <= 11263) || (code >= 12288 && code <= 12351) ||
+        (code >= 65040 && code <= 65135) || (code >= 65280 && code <= 65295) ||
+        (code >= 65306 && code <= 65312) || (code >= 65339 && code <= 65344) ||
+        (code >= 65371 && code <= 65381) || code == 65279 || code >= 126976
+}
+
+/// Scripts written without spaces: each character is a word of its own.
+fn stands_alone(code: u32) -> bool {
+    (code >= 12352 && code <= 12543) || (code >= 13312 && code <= 40959) || (code >= 131072 && code <= 196607)
+}
+
+fn end_word(mut words: Vec<str>, mut word: str) {
+    if !word.is_empty() {
+        words.push(word.clone())
+        word.clear()
+    }
+}
+
+/// The words of `text` in order, case folded.
+fn words_of(text: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let word = ""
+    for c in fold_text(text).chars() {
+        let code: u32 = c
+        // Joiners change only how a word is drawn.
+        if code == 8204 || code == 8205 { continue }
+        if code >= 131072 && code <= 196607 {
+            end_word(mut words, mut word)
+            std.text.push_char(mut word, c)
+            end_word(mut words, mut word)
+        } else if code < 128 {
+            if std.text.is_ascii_alnum(code.to_u8()) { std.text.push_char(mut word, c) } else { end_word(mut words, mut word) }
+        } else if std.text.is_whitespace(c) || separates(code) {
+            end_word(mut words, mut word)
+        } else if stands_alone(code) {
+            end_word(mut words, mut word)
+            std.text.push_char(mut word, c)
+            end_word(mut words, mut word)
+        } else {
+            std.text.push_char(mut word, c)
+        }
+    }
+    end_word(mut words, mut word)
+    words
+}
+
+/// A word as it is stored in the FTS5 index. One with a character past the
+/// Latin letters becomes `9q` and seven digits for each character, which no
+/// tokenizer or stemmer changes, and which keeps prefixes as prefixes.
+fn index_word(word: str) -> str {
+    let plain = true
+    for c in word.chars() {
+        let code: u32 = c
+        if code >= 768 { plain = false }
+    }
+    if plain { return word.clone() }
+    let out = "9q"
+    for c in word.chars() {
+        let code: u32 = c
+        let digits = "${code.to_u64() + 10000000}"
+        out.push(digits[1..8])
+    }
+    out
+}
+
+fn index_text(words: [str]) -> str {
+    let out = ""
+    for i in 0..words.len() {
+        if i > 0 { out.push(" ") }
+        out.push(index_word(words[i]))
+    }
+    out
+}
+
+fn is_stop_word(word: str) -> bool {
+    let wanted = " $word "
+    STOP_WORDS.contains(wanted)
+}
+
+/// The different words of a query that count: common words are left out unless
+/// there is nothing else, and no more than `MAX_WORDS`.
+fn search_words(query: str) -> Vec<str> {
+    let all = words_of(query)
+    let words: Vec<str> = []
+    for skip_common in [true, false] {
+        for i in 0..all.len() {
+            if words.len() >= MAX_WORDS { break }
+            if skip_common && is_stop_word(all[i]) { continue }
+            if !words.contains(all[i]) { words.push(all[i].clone()) }
+        }
+        if !words.is_empty() { break }
+    }
+    words
+}

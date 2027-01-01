@@ -82,17 +82,17 @@ test "store: a later migration upgrades the file and keeps its memories" {
             let next: Vec<str> = ["CREATE TABLE later (x INTEGER)"]
             steps.push(move next)
             migrate(mut s.db, steps)?
-            assert schema_version(mut s.db)? == 3
+            assert schema_version(mut s.db)? == 5
             assert text_of(mut s, 1)? == "kept"
 
             // A failing step changes nothing.
             let steps = migrations()
             let second: Vec<str> = ["CREATE TABLE later (x INTEGER)"]
-            let fourth: Vec<str> = ["CREATE TABLE half (x INTEGER)", "not sql"]
+            let bad: Vec<str> = ["CREATE TABLE half (x INTEGER)", "not sql"]
             steps.push(move second)
-            steps.push(move fourth)
+            steps.push(move bad)
             assert code_of(try migrate(mut s.db, steps)) == "database"
-            assert schema_version(mut s.db)? == 3
+            assert schema_version(mut s.db)? == 5
             assert scalar(mut s.db, "SELECT count(*) FROM sqlite_schema WHERE name = 'half'", [])? == .Some(0)
         }
         assert code_of(try open_and_close(dir)) == "newer_schema"

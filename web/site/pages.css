@@ -1,0 +1,77 @@
+/* Extra rules for the three pages: Connected AIs, Paste a chat, Copy for an AI.
+   Shared tokens and classes (.btn, .code, .tabs, .hide, .err, .hint, .field) are in style.css. */
+
+.sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+
+.add h2 { font-size: 17px; }
+.add form { margin-top: 4px; }
+
+.choice { border: 0; margin: 0 0 16px; padding: 0; min-width: 0; display: grid; gap: 0; }
+.choice legend { font-size: 13px; font-weight: 500; padding: 0; margin: 0 0 6px; }
+.opt { display: flex; align-items: center; gap: 10px; min-height: 36px; cursor: pointer; }
+
+.fold { margin-top: 24px; }
+.fold summary { cursor: pointer; color: var(--soft); min-height: 44px; display: flex; align-items: center; border-radius: 5px; }
+.fold summary:hover { color: var(--ink); }
+.fold table { margin-top: 4px; }
+.list-place:focus { outline: none; }
+
+.steps { margin: 0 0 16px; padding-left: 22px; }
+.steps li { margin: 0 0 14px; padding-left: 4px; }
+.steps li .code { margin-top: 10px; }
+.steps a { color: var(--link); }
+
+.keyed { margin-top: 28px; padding-top: 24px; border-top: 1px solid var(--line); }
+.keyed h3 { font-size: 17px; font-weight: 600; margin: 0 0 8px; }
+.keyed h3:focus { outline: none; }
+.keyed .tabs { margin-top: 24px; }
+.keyed > p { margin: 0 0 12px; }
+
+.connect { max-width: 520px; }
+
+.check-list { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--line); }
+.check-list li { border-bottom: 1px solid var(--line); }
+.pick { display: flex; align-items: flex-start; gap: 12px; padding: 10px 0; cursor: pointer; min-height: 44px; }
+.pick input { margin-top: 4px; }
+.pick > span { min-width: 0; overflow-wrap: anywhere; display: grid; gap: 2px; }
+.pick b { font-weight: 550; }
+.results { margin-top: 12px; }
+.results > .btn { margin-top: 12px; }
+
+.find { display: flex; align-items: flex-end; gap: 10px; }
+.find .field { flex: 1; min-width: 0; margin: 0; }
+
+.picked { margin-top: 32px; }
+.picked h2 { margin-bottom: 4px; }
+.picked-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 0; }
+.picked-row > span:first-child { min-width: 0; overflow-wrap: anywhere; }
+.row-actions { display: flex; gap: 8px; flex: none; }
+
+.preview-box { margin-top: 32px; }
+.preview { margin: 0; max-height: 340px; overflow: auto; padding: 12px 14px; background: var(--side); border: 1px solid var(--line); border-radius: 6px; font: 13px/1.55 ui-monospace, Menlo, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--ink); }
+.preview:focus-visible { outline-offset: 2px; }
+.row-end { display: flex; justify-content: flex-end; align-items: center; gap: 12px; margin-top: 16px; flex-wrap: wrap; }
+.preview-box .hint { margin-top: 8px; }
+
+textarea.big { min-height: 320px; font-size: 14px; line-height: 1.6; }
+
+@media (max-width: 720px) {
+  .find { flex-direction: column; align-items: stretch; }
+  .find > .btn { min-height: 44px; }
+  .row-end .btn { flex: 1; }
+  .picked-row { align-items: flex-start; }
+  textarea.big { min-height: 160px; height: 34dvh; }
+  .opt { min-height: 44px; }
+}
+
+.compact { margin-top: 40px; padding-top: 24px; border-top: 1px solid var(--line); }
+.compact > .hint { margin: 0 0 16px; }
+.compact .fold { margin: 0 0 8px; }
+.compact .fold > .btn { margin-bottom: 8px; }
+.compact output { font-weight: 400; font-variant-numeric: tabular-nums; }
+.compact input[type=range] { border: 0; padding: 0; background: none; accent-color: var(--link); min-height: 44px; cursor: pointer; }
+.compact .preview { margin-top: 8px; }
+.compact .banner { margin: 16px 0 8px; }
+@media (max-width: 720px) { .compact .hint a { display: inline-flex; align-items: center; min-height: 44px; } }
+.compact .outcome { margin-top: 20px; }
+.compact .outcome h3 { margin-top: 0; }

@@ -1,0 +1,468 @@
+/// Search: the words ranking (BM25) and the meaning ranking (vectors) are
+/// combined by reciprocal rank fusion.
+namespace core
+
+const SNIPPET_BEFORE: u64 = 40
+pub const SNIPPET_CHARS: u64 = 160
+/// How many passages each ranking looks at, at least.
+const CANDIDATES: u64 = 200
+/// The constant of reciprocal rank fusion: higher makes rank matter less.
+const FUSION_K: f64 = 20.0
+const WORDS_WEIGHT: f64 = 1.0
+const MEANING_WEIGHT: f64 = 1.0
+/// A passage less close to the query than this is not found by meaning.
+const MIN_CLOSENESS: f32 = 0.25
+/// Links of this many of the best hits are added when there is room.
+const NEIGHBOURS_OF: u64 = 3
+/// About how many matching passages one search scores, over all its words, so
+/// that common words cannot hold up the one thread.
+const SCORE_ROWS: u64 = 40000
+/// Every word costs time for each passage there is, even when few are scored.
+/// Past this many words times passages, a search asks for fewer words.
+const WORD_PASSAGES: u64 = 1000000
+const LEAST_WORDS: u64 = 6
+/// The newest passages looked at to tell how common a word is.
+const SAMPLE_ROWS: u64 = 2000
+/// How much text one search reads to find parts of words. Titles are all read.
+const SCAN_BYTES: u64 = 16777216
+
+pub struct Hit { pub id: i64, pub title: str, pub version: i64, pub updated: i64, pub snippet: str }
+
+/// `more` says that more memories matched than `hits` holds.
+pub struct Found { pub hits: Vec<Hit>, pub more: bool }
+
+/// In place of a passage: the match is somewhere in the whole text.
+const WHOLE_TEXT: i64 = -1
+
+/// A memory found, its best passage (0 for the first one) and its score.
+@derive(Copy)
+struct Ranked { id: i64, passage: i64, score: f64 }
+
+/// One line of `text`, starting a little before character number `from`.
+fn snippet_of(text: str, from: u64, chars: u64) -> str {
+    let start = if from > SNIPPET_BEFORE { from - SNIPPET_BEFORE } else { 0 }
+    let out = ""
+    let n: u64 = 0
+    for c in text.chars() {
+        if n >= start + chars {
+            out.push("…")
+            break
+        }
+        if n >= start {
+            let code: u32 = c
+            if code < 32 || (code >= 127 && code <= 159) || code == 8232 || code == 8233 {
+                out.push(" ")
+            } else {
+                std.text.push_char(mut out, c)
+            }
+        }
+        n += 1
+    }
+    out
+}
+
+/// Where in the text (as a character number) the first of `words` appears.
+/// `folded` is the folded text. Folding turns one character into one character,
+/// so the count carries over.
+fn first_match(folded: str, words: [str]) -> u64 {
+    let best = folded.len()
+    for word in words {
+        let at = folded.find(word) ?? folded.len()
+        if at < best { best = at }
+    }
+    if best == folded.len() { return 0 }
+    let count: u64 = 0
+    for i in 0..best {
+        // Count the first byte of each character.
+        let b = folded.byte(i)
+        if b < 128 || b >= 192 { count += 1 }
+    }
+    count
+}
+
+/// The FTS5 query for one word. It is quoted and holds only what `words_of` lets
+/// through, so nothing typed is ever read as FTS5 syntax. In a short query a
+/// word may be the start of one.
+fn match_word(word: str, short: bool) -> str {
+    let out = "\""
+    out.push(index_word(word))
+    out.push("\"")
+    if short && word.len() >= 3 { out.push("*") }
+    out
+}
+
+@derive(Copy)
+struct Scored { passage: i64, memory: i64, score: f64 }
+
+fn score_order(a: Scored, b: Scored) -> Ordering {
+    // `bm25` is lower for a better match. The newer passage wins a tie.
+    if a.score < b.score {
+        Ordering.Less
+    } else if a.score > b.score {
+        Ordering.Greater
+    } else {
+        b.passage.cmp(a.passage)
+    }
+}
+
+/// Which matches of one word are scored: passages after `floor`, at most `most`.
+@derive(Copy)
+struct Reach { floor: u64, most: u64 }
+
+/// Shares `budget` rows between the words. A rare word is scored wherever it is;
+/// a common one only in the newest passages, as many as its share reaches.
+fn reaches(mut db: bsqlite.Database, words: [str], short: bool, last: u64, budget: u64) -> Vec<Reach>
+    needs { std.sys.Fs }
+    fails { Error }
+{
+    let out: Vec<Reach> = Vec.filled(words.len(), Reach { floor: 0, most: budget })
+    if last * words.len() <= budget { return out }
+    let span = std.num.min(last, SAMPLE_ROWS)
+    let hits: Vec<u64> = []
+    for word in words {
+        let found = scalar(
+            mut db,
+            "SELECT count(*) FROM passage_words WHERE passage_words MATCH ? AND rowid > ?",
+            [txt(match_word(word, short)), int((last - span).to_i64())],
+        )? ?? 0
+        hits.push(found.to_u64())
+    }
+    // The rarest first, so that what they leave unused goes to the common ones.
+    let order: Vec<u64> = []
+    for i in 0..words.len() { order.push(i) }
+    order.sort_by { a, b => hits[a].cmp(hits[b]) }
+    let left = budget
+    for n in 0..order.len() {
+        let i = order[n]
+        let share = left / (order.len() - n)
+        let expected = hits[i] * last / span
+        let floor: u64 = 0
+        if expected > share {
+            let reach = share * span / hits[i]
+            if reach < last { floor = last - reach }
+        }
+        out[i] = Reach { floor, most: std.num.max(share * 2, 100u64) }
+        left -= std.num.min(expected, share)
+    }
+    out
+}
+
+/// The words to ask for when there are `last` passages: all of them, or on a
+/// very large file the longest, which are mostly the rarest.
+fn affordable(words: [str], last: u64) -> Vec<str> {
+    let most = std.num.max(WORD_PASSAGES / std.num.max(last, 1u64), LEAST_WORDS)
+    let out: Vec<str> = []
+    for i in 0..words.len() { out.push(words[i].clone()) }
+    if out.len() > most {
+        out.sort_by { a, b => b.len().cmp(a.len()) }
+        out.truncate(most)
+    }
+    out
+}
+
+/// Memories by how well their best passage matches the words: BM25 summed over
+/// the words. `bsqlite` has no `OR` in a match, so each word is asked for alone.
+fn by_words(mut db: bsqlite.Database, words: [str], most: u64, budget: u64) -> Vec<Ranked>
+    needs { std.sys.Fs }
+    fails { Error }
+{
+    if words.is_empty() { return [] }
+    let short = words.len() <= 3
+    let newest = scalar(mut db, "SELECT id FROM passage ORDER BY id DESC LIMIT 1", [])? ?? 0
+    let last = std.num.max(newest, 0i64).to_u64()
+    let asked = affordable(words, last)
+    let reach = reaches(mut db, asked.view_of(), short, last, budget)?
+    let place: Map<i64, u64> = Map.new()
+    let scored: Vec<Scored> = []
+    for w in 0..asked.len() {
+        let rows = query(
+            mut db,
+            "SELECT p.id, p.memory, bm25(passage_words, 3.0, 1.0) FROM passage_words JOIN passage p ON p.id = passage_words.rowid WHERE passage_words MATCH ? AND passage_words.rowid > ? LIMIT ?",
+            [txt(match_word(asked[w], short)), int(reach[w].floor.to_i64()), int(reach[w].most.to_i64())],
+        )?
+        for r in 0..rows.len() {
+            let passage = col_int(rows, r, 0)?
+            let .Some(cell) = rows.cell(r, 2) else { fail Error.Corrupt }
+            let .Some(score) = cell.as_f64() else { fail Error.Corrupt }
+            if place.lookup(passage) is .Some(at) {
+                scored[at] = Scored { passage, memory: scored[at].memory, score: scored[at].score + score }
+            } else {
+                place.insert(passage, scored.len())
+                scored.push(Scored { passage, memory: col_int(rows, r, 1)?, score })
+            }
+        }
+    }
+    scored.sort_by { a, b => score_order(a, b) }
+    let seen: Set<i64> = Set.new()
+    let out: Vec<Ranked> = []
+    for i in 0..scored.len() {
+        if out.len() >= most { break }
+        if seen.insert(scored[i].memory) {
+            out.push(Ranked { id: scored[i].memory, passage: scored[i].passage, score: 0.0 })
+        }
+    }
+    out
+}
+
+/// The pieces of a query as they were typed, case folded: what is looked for
+/// inside words, so that a part of a word, an emoji or a sign is found.
+fn search_terms(query_text: str) -> Vec<str> {
+    let terms: Vec<str> = []
+    for term in std.text.split_whitespace(fold_text(query_text)) {
+        if terms.len() < MAX_WORDS && !terms.contains(term) { terms.push(term.clone()) }
+    }
+    terms
+}
+
+/// Live memories holding every term somewhere in the title or text: first those
+/// with all of them in the title, then the rest, newest first. Every title is
+/// read, and `bytes` of text. At most `most`, none of them in `skip`.
+fn by_substring(mut db: bsqlite.Database, terms: [str], skip: Set<i64>, most: u64, bytes: u64) -> Vec<Ranked>
+    needs { std.sys.Fs }
+    fails { Error }
+{
+    let out: Vec<Ranked> = []
+    if terms.is_empty() || most == 0 { return out }
+    let rows = query(
+        mut db,
+        "SELECT id, title FROM memory WHERE trashed IS NULL ORDER BY updated DESC, id DESC LIMIT ?",
+        [int(MAX_GRAPH_NODES.to_i64())],
+    )?
+    let rest: Vec<i64> = []
+    let titles: Vec<str> = []
+    for r in 0..rows.len() {
+        if out.len() >= most { return out }
+        let id = col_int(rows, r, 0)?
+        if skip.contains(id) { continue }
+        let title = fold_text(col_str(rows, r, 1)?)
+        let all = true
+        for term in terms {
+            if !title.contains(term) { all = false }
+        }
+        if all {
+            out.push(Ranked { id, passage: WHOLE_TEXT, score: 0.0 })
+        } else {
+            rest.push(id)
+            titles.push(move title)
+        }
+    }
+    let used: u64 = 0
+    for i in 0..rest.len() {
+        if out.len() >= most || used >= bytes { break }
+        let found = query(mut db, "SELECT text FROM memory WHERE id = ?", [int(rest[i])])?
+        if found.is_empty() { continue }
+        let text = col_str(found, 0, 0)?
+        used += text.len()
+        let folded = fold_text(text)
+        let all = for term in terms {
+            if !titles[i].contains(term) && !folded.contains(term) { break false }
+        } else {
+            true
+        }
+        if all { out.push(Ranked { id: rest[i], passage: WHOLE_TEXT, score: 0.0 }) }
+    }
+    out
+}
+
+/// Memories by how close their closest passage is in meaning.
+fn by_meaning(model: search.Model, vectors: Vectors, text: str, most: u64) -> Vec<Ranked> {
+    let .Some(wanted) = vector_of(model, text) else { return [] }
+    let near = search.top_k_i8(wanted.view_of(), vectors.flat.view_of(), most)
+    let seen: Set<i64> = Set.new()
+    let out: Vec<Ranked> = []
+    for i in 0..near.len() {
+        if near[i].score < MIN_CLOSENESS { break }
+        let id = vectors.memory[near[i].index]
+        if seen.insert(id) { out.push(Ranked { id, passage: vectors.passage[near[i].index], score: 0.0 }) }
+    }
+    out
+}
+
+/// Reciprocal rank fusion, best first. The words ranking gives the passage.
+fn fused(words: [Ranked], meaning: [Ranked]) -> Vec<Ranked> {
+    let place: Map<i64, u64> = Map.new()
+    let out: Vec<Ranked> = []
+    for i in 0..words.len() {
+        place.insert(words[i].id, out.len())
+        out.push(Ranked { id: words[i].id, passage: words[i].passage, score: WORDS_WEIGHT / (FUSION_K + (i + 1).to_f64()) })
+    }
+    for i in 0..meaning.len() {
+        let add = MEANING_WEIGHT / (FUSION_K + (i + 1).to_f64())
+        if place.lookup(meaning[i].id) is .Some(at) {
+            out[at] = Ranked { id: out[at].id, passage: out[at].passage, score: out[at].score + add }
+        } else {
+            out.push(Ranked { id: meaning[i].id, passage: meaning[i].passage, score: add })
+        }
+    }
+    // Stable, so equal scores keep the words order.
+    out.sort_by { a, b => if a.score > b.score { Ordering.Less } else if a.score < b.score { Ordering.Greater } else { Ordering.Equal } }
+    out
+}
+
+/// What is shown of one found memory: its title and a piece of the passage.
+/// `.None` if the index names a memory that is no longer there.
+fn hit_of(mut db: bsqlite.Database, found: Ranked, words: [str], chars: u64, about: str) -> Option<Hit>
+    needs { std.sys.Fs }
+    fails { Error }
+{
+    let row = query(mut db, "SELECT title, version, text, updated FROM memory WHERE id = ? AND trashed IS NULL", [int(found.id)])?
+    if row.is_empty() { return .None }
+    let text = col_str(row, 0, 2)?
+    let piece = ""
+    if found.passage == WHOLE_TEXT {
+        piece = text.clone()
+    } else {
+        let span = query(mut db, "SELECT start, stop FROM passage WHERE id = ?", [int(found.passage)])?
+        piece = if span.is_empty() {
+            span_text(text, 0, PASSAGE_MAX.to_i64())
+        } else {
+            span_text(text, col_int(span, 0, 0)?, col_int(span, 0, 1)?)
+        }
+    }
+    let snippet = about.clone()
+    snippet.push(snippet_of(piece, first_match(fold_text(piece), words), chars))
+    .Some(Hit {
+        id: found.id,
+        title: col_str(row, 0, 0)?,
+        version: col_int(row, 0, 1)?,
+        updated: col_int(row, 0, 3)?,
+        snippet,
+    })
+}
+
+fn newest(mut db: bsqlite.Database, limit: u64, chars: u64) -> Found needs { std.sys.Fs } fails { Error } {
+    let most = std.num.min(limit, MAX_PAGE)
+    let ids = query(
+        mut db,
+        "SELECT id FROM memory WHERE trashed IS NULL ORDER BY updated DESC, id DESC LIMIT ?",
+        [int(most.to_i64() + 1)],
+    )?
+    let hits: Vec<Hit> = []
+    for r in 0..std.num.min(ids.len(), most) {
+        let found = Ranked { id: col_int(ids, r, 0)?, passage: 0, score: 0.0 }
+        if hit_of(mut db, found, [], chars, "")? is .Some(hit) { hits.push(move hit) }
+    }
+    Found { hits, more: ids.len() > most }
+}
+
+/// The live memories linked to or from `id`.
+fn neighbours(mut db: bsqlite.Database, id: i64, most: u64) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
+    let rows = query(
+        mut db,
+        "SELECT m.id FROM link l JOIN memory m ON m.fold = l.fold AND m.trashed IS NULL WHERE l.source = ? ORDER BY l.rowid LIMIT ?",
+        [int(id), int(most.to_i64())],
+    )?
+    let out: Vec<i64> = []
+    for r in 0..rows.len() { out.push(col_int(rows, r, 0)?) }
+    let back = query(
+        mut db,
+        "SELECT l.source FROM memory m JOIN link l ON l.fold = m.fold WHERE m.id = ? AND m.trashed IS NULL ORDER BY l.source LIMIT ?",
+        [int(id), int(most.to_i64())],
+    )?
+    for r in 0..back.len() { out.push(col_int(back, r, 0)?) }
+    out
+}
+
+/// The order to show: an exact title, then what matches by words or meaning.
+/// When fewer than `limit` match by words, the memories holding what was typed
+/// come after those, ahead of the ones found by meaning alone.
+fn order_of(mut db: bsqlite.Database, query_text: str, ranked: Vec<Ranked>, by_word: Set<i64>, limit: u64)
+    -> Vec<Ranked>
+    needs { std.sys.Fs }
+    fails { Error }
+{
+    let order: Vec<Ranked> = []
+    let placed: Set<i64> = Set.new()
+    // An exact title comes first, whatever the rankings say.
+    let exact = live_with_title(mut db, trim_space(query_text))?
+    if exact is .Some(id) {
+        let passage: i64 = 0
+        for i in 0..ranked.len() {
+            if ranked[i].id == id { passage = ranked[i].passage }
+        }
+        let _ = placed.insert(id)
+        order.push(Ranked { id, passage, score: 0.0 })
+    }
+    let parts: Vec<Ranked> = []
+    if by_word.len() < limit {
+        let skip: Set<i64> = Set.new()
+        for i in 0..ranked.len() {
+            if by_word.contains(ranked[i].id) { let _ = skip.insert(ranked[i].id) }
+        }
+        if exact is .Some(id) { let _ = skip.insert(id) }
+        let terms = search_terms(query_text)
+        parts = by_substring(mut db, terms.view_of(), skip, limit - by_word.len() + 1, SCAN_BYTES)?
+    }
+    if !parts.is_empty() {
+        for i in 0..ranked.len() {
+            if by_word.contains(ranked[i].id) && placed.insert(ranked[i].id) { order.push(ranked[i]) }
+        }
+        for i in 0..parts.len() {
+            if placed.insert(parts[i].id) { order.push(parts[i]) }
+        }
+    }
+    for i in 0..ranked.len() {
+        if placed.insert(ranked[i].id) { order.push(ranked[i]) }
+    }
+    order
+}
+
+fn ranked_hits(mut db: bsqlite.Database, words: [str], order: [Ranked], limit: u64, chars: u64) -> Found
+    needs { std.sys.Fs }
+    fails { Error }
+{
+    let more = order.len() > limit
+    let hits: Vec<Hit> = []
+    let shown: Set<i64> = Set.new()
+    for i in 0..order.len() {
+        if hits.len() >= limit { break }
+        let _ = shown.insert(order[i].id)
+        if hit_of(mut db, order[i], words, chars, "")? is .Some(hit) { hits.push(move hit) }
+    }
+    // Room left: what the best hits are linked with.
+    for i in 0..std.num.min(order.len(), NEIGHBOURS_OF) {
+        if hits.len() >= limit { break }
+        let near = neighbours(mut db, order[i].id, limit)?
+        for n in 0..near.len() {
+            if hits.len() >= limit { break }
+            if !shown.insert(near[n]) { continue }
+            let found = Ranked { id: near[n], passage: 0, score: 0.0 }
+            let about = "(linked with id ${order[i].id}) "
+            if hit_of(mut db, found, words, chars, about)? is .Some(hit) { hits.push(move hit) }
+        }
+    }
+    Found { hits, more }
+}
+
+/// Live memories that match `query_text` by words or by meaning, best first. An
+/// empty query gives the newest. `chars` is the length of a snippet.
+pub fn Store.search(mut s: Store, query_text: str, limit: u64, chars: u64 = SNIPPET_CHARS) -> Found
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    s.heal()?
+    if trim_space(query_text).is_empty() {
+        return in_transaction(mut s.db, "BEGIN") { mut db => newest(mut db, limit, chars)? }?
+    }
+    s.refresh_vectors()?
+    let words = search_words(query_text)
+    let most = std.num.max(CANDIDATES, std.num.min(limit, 100000u64) * 2)
+    let meaning: Vec<Ranked> = []
+    if s.model is .Some(model) {
+        // Common words would only blur the meaning of what is asked.
+        let asked = std.text.join(words, " ")
+        meaning = by_meaning(model, s.vectors, asked, most)
+    }
+    in_transaction(mut s.db, "BEGIN") { mut db =>
+        let matched = by_words(mut db, words.view_of(), most, SCORE_ROWS)?
+        let by_word: Set<i64> = Set.new()
+        for i in 0..matched.len() { let _ = by_word.insert(matched[i].id) }
+        let ranked = fused(matched.view_of(), meaning.view_of())
+        let order = order_of(mut db, query_text, ranked, by_word, limit)?
+        // A part of a word also says where the snippet starts.
+        let shown = words.clone()
+        let terms = search_terms(query_text)
+        for i in 0..terms.len() { shown.push(terms[i].clone()) }
+        ranked_hits(mut db, shown.view_of(), order.view_of(), limit, chars)?
+    }?
+}

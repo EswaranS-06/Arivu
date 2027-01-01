@@ -2,7 +2,7 @@
 namespace app
 
 fn run_command(command: Command) -> u8
-    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.sys.Process, std.sys.Stdio, std.sys.TlsRoots, std.sys.Tty }
 {
     try {
         match command {
@@ -12,6 +12,7 @@ fn run_command(command: Command) -> u8
             }
             .Serve => serve(load_settings()?)
             .Stdio => run_stdio()
+            .Password => set_password(load_state()?)
             other => run_key_command(load_state()?, other)
         }
     } catch {

@@ -82,7 +82,7 @@ If the memory was changed again later, Arivu refuses, so that it does not overwr
 
 "Remove" moves a memory to Trash. It is not deleted, and search no longer finds it. To get it back, undo the change that removed it.
 
-No AI can delete anything for good. Emptying the Trash will be possible on the website, which is not built yet.
+No AI can delete anything for good. Only you can, on [the website](WEBSITE.md), in Trash.
 
 Arivu tells your AIs to remove only when you ask, or when two memories are merged. An AI can still make a mistake. That is why Trash and undo exist.
 
@@ -96,7 +96,7 @@ Your AI app shows these names when it asks for permission.
 
 | Tool | What it does | Changes something? |
 |---|---|---|
-| `memory_search` | Finds memories that contain all the words. Without words, lists the newest | No |
+| `memory_search` | Finds memories by words and meaning, best first. Without words, lists the newest | No |
 | `memory_read` | Reads up to ten memories, or one section | No |
 | `memory_link` | Lists, adds or removes links | Only add and remove |
 | `memory_create` | Saves a new memory | Yes |
@@ -116,4 +116,4 @@ It is fine to always allow the first two. An app with a `--read-only` key sees o
 | One memory | 1 MB of text, and links to 1,000 different titles |
 | Title | 200 characters, without `[ ] \| #` or a backtick |
 | Calls | 300 a minute for each key |
-| Search | Finds the words as you write them. It does not know words that mean the same yet |
+| Search | Finds words and their English forms (`filter`, `filtered`). With the [model file](INSTALL.md#search-by-meaning) it also finds by meaning, in English. Tamil is found by its words only, written as in the memory. Only the first 16 different words of a question count |

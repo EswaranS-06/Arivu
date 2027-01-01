@@ -39,7 +39,7 @@ pub fn Store.undo(mut s: Store, actor: Actor, change: i64) -> Undone
     fails { Error }
 {
     s.heal()?
-    in_transaction(mut s.db, "BEGIN IMMEDIATE") { mut db =>
+    write(mut s.db, s.model) { mut db =>
         let found = query(mut db, "SELECT kind, touched FROM change WHERE id = ?", [int(change)])?
         if found.is_empty() { fail Error.NotFound { id: change } }
         let kind = kind_of(col_str(found, 0, 0)?)?

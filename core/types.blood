@@ -195,6 +195,7 @@ pub struct VersionInfo {
     pub actor: Actor,
     pub time: i64,
     pub change: i64,
+    pub kind: Kind,
 }
 
 pub struct Version {

@@ -2,7 +2,7 @@
 namespace app
 
 fn run_server(listener: std.os.Fd, signals: std.sys.SignalWatcher, hub: view std.sync.Shared<std.sync.Mutex<Hub>>)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.sys.Stdio }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.sys.Process, std.sys.Stdio }
     fails { std.sys.IoError, http.RouteConflict }
 {
     provide { App.Arivu(hub) } {
@@ -20,12 +20,28 @@ fn run_server(listener: std.os.Fd, signals: std.sys.SignalWatcher, hub: view std
     }
 }
 
+/// Turns on search by meaning. Without a usable model Arivu says so and
+/// searches by words only.
+fn load_model(mut store: core.Store, path: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { core.Error }
+{
+    match move (try search.load(path)) {
+        .Ok(model) => {
+            let made = store.use_model(move model)?
+            if made > 0 { std.sys.Stdio.eprintln("event=passages_indexed count=$made") }
+        }
+        .Err(e) => std.sys.Stdio.eprintln("arivu: no usable model file at $path (${std.text.show(e)}), so search is by words only")
+    }
+}
+
 fn serve(settings: Settings) -> u8
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.sys.Stdio }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.sys.Process, std.sys.Stdio }
 {
     try {
         let change = mcp_server(.Change)?
         let read_only = mcp_server(.ReadOnly)?
+        let site = web.load_site(settings.site)?
         // Watch the signals before listening, so a stop sent during start-up is not lost.
         let signals = std.sys.Signals.open([.Int, .Term])?
         defer signals.close() ?? ()
@@ -39,7 +55,22 @@ fn serve(settings: Settings) -> u8
                 return 1
             }
         }
-        let hub = std.sync.Shared.new_mutex(new_hub(move store, move change, move read_only))
+        let indexed = try { load_model(mut store, settings.model)? }
+        if indexed is .Err(e) {
+            std.sys.Stdio.eprintln("arivu: cannot index the memory file in ${settings.state}: ${e.code()}")
+            core.close(move store)
+            return 1
+        }
+        // Said only once the port and the memory file are known to be usable.
+        if site.len() == 0 { std.sys.Stdio.eprintln("arivu: no website files in ${settings.site}. Set ARIVU_SITE to the web/site folder.") }
+        // If its folder cannot be read, "Compact" says it is not set up; the rest works.
+        let compact = try { web.Compact.open(settings.compact_cmd, settings.compact_env, settings.state)? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("arivu: cannot use ${settings.state}/compact, so Compact is off")
+                web.Compact.off()
+            }
+        }
+        let hub = std.sync.Shared.new_mutex(new_hub(move store, move change, move read_only, web.Web.new(move site, settings.https, settings.hosts.clone(), move compact)))
         defer close_hub(move hub)
         std.sys.Stdio.eprintln("arivu $VERSION listening on http://${settings.bind_text}")
         run_server(listener, signals, hub)?

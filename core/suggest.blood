@@ -1,0 +1,323 @@
+/// Memories that might be linked: a title named in the other text, or close in
+/// meaning. Nothing here changes a memory.
+namespace core
+
+/// Two memories at least this close may be related.
+const SUGGEST_CLOSENESS: f32 = 0.60
+/// A new memory this close to another is probably the same one again.
+const SIMILAR_CLOSENESS: f32 = 0.80
+const SUGGESTIONS: u64 = 5
+/// Names are looked for in this much of a text.
+const NAMES_BYTES: u64 = 65536
+/// A title of one word shorter than this names too much by chance.
+const NAME_BYTES: u64 = 4
+/// The map looks for suggestions from this many of the memories changed last,
+/// so that it stays quick however many there are.
+pub const GRAPH_RECENT: u64 = 300
+const GRAPH_TEXT_BYTES: u64 = 8192
+const GRAPH_PER_MEMORY: u64 = 2
+
+@derive(Copy)
+pub enum Why {
+    /// This text contains that title.
+    Names,
+    /// That text contains this title.
+    Named,
+    /// Close in meaning.
+    Similar,
+}
+
+pub struct Suggestion { pub id: i64, pub title: str, pub why: Why }
+
+pub fn Why.name(w: Why) -> str {
+    match w {
+        .Names => "names"
+        .Named => "named"
+        .Similar => "similar"
+    }
+}
+
+/// The words of a text with a space around each, to look for whole words.
+fn spaced(words: [str]) -> str {
+    let out = " "
+    for word in words {
+        out.push(word)
+        out.push(" ")
+    }
+    out
+}
+
+/// A title as words, or `.None` if it is too slight to count as naming.
+fn name_of(title: str) -> Option<Vec<str>> {
+    let words = words_of(title)
+    if words.is_empty() { return .None }
+    if words.len() == 1 && (words[0].len() < NAME_BYTES || is_stop_word(words[0])) { return .None }
+    .Some(words)
+}
+
+/// A title is looked up by its first words, up to this many.
+const NAME_WORDS: u64 = 12
+/// Longer titles checked against one text, at most.
+const LONG_CHECKS: u64 = 200
+
+/// Every live title, found by its first words, so that the work for a text does
+/// not grow with the number of titles that start alike.
+struct Names {
+    ids: Vec<i64>,
+    /// The whole title, for those longer than `NAME_WORDS`; else empty.
+    long: Vec<str>,
+    /// The first words, joined, to the titles that have them.
+    keys: std.SecureMap<str, Vec<u64>>,
+    /// A first word to the key lengths, in words, of the titles it starts.
+    lengths: std.SecureMap<str, Vec<u64>>,
+}
+
+fn joined(words: [str], from: u64, count: u64) -> str {
+    let out = ""
+    for i in from..from + count {
+        if i > from { out.push(" ") }
+        out.push(words[i])
+    }
+    out
+}
+
+fn all_names(mut db: bsqlite.Database) -> Names needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    // Keyed maps: titles are untrusted.
+    let keys: std.SecureMap<str, Vec<u64>> = try { std.SecureMap.new()? } catch {
+        std.sys.IoError { kind, .. } => fail Error.Storage { kind }
+    }
+    let lengths: std.SecureMap<str, Vec<u64>> = try { std.SecureMap.new()? } catch {
+        std.sys.IoError { kind, .. } => fail Error.Storage { kind }
+    }
+    let names = Names { ids: [], long: [], keys, lengths }
+    let rows = query(mut db, "SELECT id, title FROM memory WHERE trashed IS NULL LIMIT ?", [int(MAX_GRAPH_NODES.to_i64())])?
+    for r in 0..rows.len() {
+        let .Some(words) = name_of(col_str(rows, r, 1)?) else { continue }
+        let at = names.ids.len()
+        let count = std.num.min(words.len(), NAME_WORDS)
+        names.ids.push(col_int(rows, r, 0)?)
+        names.long.push(if words.len() > NAME_WORDS { spaced(words.view_of()) } else { "" })
+        let key = joined(words.view_of(), 0, count)
+        let listed: Vec<u64> = names.keys.remove(key.clone()) ?? []
+        listed.push(at)
+        names.keys.insert(move key, move listed)
+        let sizes: Vec<u64> = names.lengths.remove(words[0].clone()) ?? []
+        if !sizes.contains(count) { sizes.push(count) }
+        names.lengths.insert(words[0].clone(), move sizes)
+    }
+    names
+}
+
+/// The memories whose titles stand in `text` as whole words. Each run of words
+/// is looked up once, however often the text repeats it.
+fn named_in(names: Names, text: str) -> Vec<i64> {
+    let words = words_of(span_text(text, 0, NAMES_BYTES.to_i64()))
+    let whole = ""
+    let tried: Set<str> = Set.new()
+    let seen: Set<i64> = Set.new()
+    let checks: u64 = 0
+    let out: Vec<i64> = []
+    for i in 0..words.len() {
+        let .Some(sizes) = names.lengths.get_view(words[i]) else { continue }
+        for n in 0..sizes.len() {
+            let count = sizes[n]
+            if i + count > words.len() { continue }
+            let key = joined(words.view_of(), i, count)
+            if !tried.insert(key.clone()) { continue }
+            let .Some(listed) = names.keys.get_view(key) else { continue }
+            for t in 0..listed.len() {
+                let at = listed[t]
+                if !names.long[at].is_empty() {
+                    if checks >= LONG_CHECKS { continue }
+                    checks += 1
+                    if whole.is_empty() { whole = spaced(words.view_of()) }
+                    if !whole.contains(names.long[at]) { continue }
+                }
+                if seen.insert(names.ids[at]) { out.push(names.ids[at]) }
+            }
+        }
+    }
+    out
+}
+
+/// Memories whose text holds the words of this title, as whole words.
+fn naming(mut db: bsqlite.Database, id: i64, title: str) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
+    let .Some(words) = name_of(title) else { return [] }
+    // One phrase. It may also match a title, which the second look leaves out.
+    let wanted = "\"${index_text(words.view_of())}\""
+    let rows = query(
+        mut db,
+        "SELECT p.memory, p.start, p.stop FROM passage_words JOIN passage p ON p.id = passage_words.rowid WHERE passage_words MATCH ? AND p.memory != ? ORDER BY p.memory DESC LIMIT 100",
+        [txt(wanted), int(id)],
+    )?
+    let phrase = spaced(words.view_of())
+    let seen: Set<i64> = Set.new()
+    let out: Vec<i64> = []
+    for r in 0..rows.len() {
+        let other = col_int(rows, r, 0)?
+        // The index also matches other forms of a word, so look again.
+        let found = query(mut db, "SELECT text FROM memory WHERE id = ?", [int(other)])?
+        let piece = span_text(col_str(found, 0, 0)?, col_int(rows, r, 1)?, col_int(rows, r, 2)?)
+        if spaced(words_of(piece).view_of()).contains(phrase) && seen.insert(other) { out.push(other) }
+    }
+    out
+}
+
+/// The row of `v.means` for memory `id`.
+fn mean_row(v: Vectors, id: i64) -> Option<u64> {
+    let low: u64 = 0
+    let high = v.ids.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if v.ids[middle] < id {
+            low = middle + 1
+        } else if v.ids[middle] > id {
+            high = middle
+        } else {
+            return .Some(middle)
+        }
+    }
+    .None
+}
+
+/// The memories closest in meaning to `id`, at least `least` close, best first,
+/// as `(memory, closeness)`.
+fn closest(v: Vectors, id: i64, most: u64, least: f32) -> Vec<(i64, f32)> {
+    let .Some(row) = mean_row(v, id) else { return [] }
+    let dim = search.DIM
+    let mine = v.means.view_of()[row * dim..(row + 1) * dim]
+    let near = search.top_k_i8(mine, v.means.view_of(), most + 1)
+    let out: Vec<(i64, f32)> = []
+    for i in 0..near.len() {
+        if near[i].score < least { break }
+        if near[i].index != row && out.len() < most { out.push((v.ids[near[i].index], near[i].score)) }
+    }
+    out
+}
+
+/// Live memories linked with `id` either way.
+fn linked_with(mut db: bsqlite.Database, id: i64) -> Set<i64> needs { std.sys.Fs } fails { Error } {
+    let near = neighbours(mut db, id, MAX_LINKS * 2)?
+    let out: Set<i64> = Set.new()
+    for i in 0..near.len() { let _ = out.insert(near[i]) }
+    out
+}
+
+fn add_suggestion(mut db: bsqlite.Database, mut out: Vec<Suggestion>, mut skip: Set<i64>, id: i64, why: Why)
+    needs { std.sys.Fs }
+    fails { Error }
+{
+    if out.len() >= SUGGESTIONS || !skip.insert(id) { return }
+    let row = query(mut db, "SELECT title FROM memory WHERE id = ? AND trashed IS NULL", [int(id)])?
+    if !row.is_empty() { out.push(Suggestion { id, title: col_str(row, 0, 0)?, why }) }
+}
+
+/// At most five live memories that `id` might link to and is not linked with,
+/// best first. A memory in Trash has none.
+pub fn Store.related(mut s: Store, id: i64) -> Vec<Suggestion>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    s.heal()?
+    s.refresh_vectors()?
+    let near = closest(s.vectors, id, 20, SUGGEST_CLOSENESS)
+    in_transaction(mut s.db, "BEGIN") { mut db =>
+        let current = load(mut db, id)?
+        let out: Vec<Suggestion> = []
+        if current.state.trashed.is_none() {
+            let skip = linked_with(mut db, id)?
+            let _ = skip.insert(id)
+            let names = all_names(mut db)?
+            let here = named_in(names, current.state.text)
+            let there = naming(mut db, id, current.state.title)?
+            // Those named either way come first, the closest in meaning ahead.
+            for i in 0..near.len() {
+                let (other, _) = near[i]
+                if here.contains(other) { add_suggestion(mut db, mut out, mut skip, other, .Names)? }
+                if there.contains(other) { add_suggestion(mut db, mut out, mut skip, other, .Named)? }
+            }
+            for i in 0..here.len() { add_suggestion(mut db, mut out, mut skip, here[i], .Names)? }
+            for i in 0..there.len() { add_suggestion(mut db, mut out, mut skip, there[i], .Named)? }
+            for i in 0..near.len() {
+                let (other, _) = near[i]
+                add_suggestion(mut db, mut out, mut skip, other, .Similar)?
+            }
+        }
+        out
+    }?
+}
+
+/// Another memory that is very close in meaning to `id`, if there is one.
+pub fn Store.very_similar(mut s: Store, id: i64) -> Option<LinkTo>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    s.heal()?
+    s.refresh_vectors()?
+    let near = closest(s.vectors, id, 1, SIMILAR_CLOSENESS)
+    if near.is_empty() { return .None }
+    let (other, _) = near[0]
+    let row = query(mut s.db, "SELECT title FROM memory WHERE id = ? AND trashed IS NULL", [int(other)])?
+    if row.is_empty() { return .None }
+    .Some(LinkTo { id: other, title: col_str(row, 0, 0)? })
+}
+
+/// Keeps a pair that is not there yet, if neither memory has its two.
+fn add_pair(mut out: Vec<(i64, i64)>, mut taken: Set<str>, mut count: Map<i64, u64>, a: i64, b: i64) {
+    if a == b { return }
+    let low = std.num.min(a, b)
+    let high = std.num.max(a, b)
+    if (count.lookup(low) ?? 0) >= GRAPH_PER_MEMORY || (count.lookup(high) ?? 0) >= GRAPH_PER_MEMORY { return }
+    if !taken.insert("$low $high") { return }
+    count.insert(low, (count.lookup(low) ?? 0) + 1)
+    count.insert(high, (count.lookup(high) ?? 0) + 1)
+    out.push((low, high))
+}
+
+/// Pairs that might be related and are not linked, at most two for each memory,
+/// found from the `GRAPH_RECENT` memories changed last.
+pub fn Store.suggested_pairs(mut s: Store) -> Vec<(i64, i64)>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    s.heal()?
+    s.refresh_vectors()?
+    let recent: Vec<i64> = []
+    let rows = query(
+        mut s.db,
+        "SELECT id FROM memory WHERE trashed IS NULL ORDER BY updated DESC, id DESC LIMIT ?",
+        [int(GRAPH_RECENT.to_i64())],
+    )?
+    for r in 0..rows.len() { recent.push(col_int(rows, r, 0)?) }
+    let close: Vec<Vec<(i64, f32)>> = []
+    for i in 0..recent.len() {
+        let near = closest(s.vectors, recent[i], 6, SUGGEST_CLOSENESS)
+        close.push(move near)
+    }
+    in_transaction(mut s.db, "BEGIN") { mut db =>
+        let names = all_names(mut db)?
+        let out: Vec<(i64, i64)> = []
+        let taken: Set<str> = Set.new()
+        let count: Map<i64, u64> = Map.new()
+        for i in 0..recent.len() {
+            let id = recent[i]
+            let found = query(
+                mut db,
+                "SELECT substr(CAST(text AS BLOB), 1, ?) FROM memory WHERE id = ?",
+                [int(GRAPH_TEXT_BYTES.to_i64()), int(id)],
+            )?
+            if found.is_empty() { continue }
+            let here = named_in(names, col_head(found, 0, 0)?)
+            if here.is_empty() && close[i].is_empty() { continue }
+            let linked = linked_with(mut db, id)?
+            for n in 0..here.len() {
+                if !linked.contains(here[n]) { add_pair(mut out, mut taken, mut count, id, here[n]) }
+            }
+            for n in 0..close[i].len() {
+                let (other, _) = close[i][n]
+                if !linked.contains(other) { add_pair(mut out, mut taken, mut count, id, other) }
+            }
+        }
+        out
+    }?
+}

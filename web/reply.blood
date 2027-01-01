@@ -1,0 +1,120 @@
+/// Answers: the headers every one carries, and errors in plain words.
+namespace web
+
+const CSP: str = "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+
+fn secured(move r: http.Response) -> http.Response {
+    r.with_added_header("Content-Security-Policy", CSP)
+        .with_added_header("X-Content-Type-Options", "nosniff")
+        .with_added_header("Referrer-Policy", "no-referrer")
+        .with_added_header("Cross-Origin-Opener-Policy", "same-origin")
+}
+
+fn json_text(status: u16, move body: str) -> http.Response {
+    let reply = http.Response { status, content_type: "application/json", headers: "", body: http.Body.Text(body) }
+    secured(reply).with_added_header("Cache-Control", "no-store")
+}
+
+fn json<T: std.Json>(value: T) -> http.Response {
+    json_text(200, std.json.encode(value))
+}
+
+@derive(std.Json)
+struct ProblemBody { code: str, message: str }
+
+@derive(std.Json)
+struct Failure { error: ProblemBody }
+
+@derive(std.Json)
+struct Current { version: i64, title: str, text: str }
+
+@derive(std.Json)
+struct ConflictFailure { error: ProblemBody, current: Current }
+
+@derive(std.Json)
+struct TakenFailure { error: ProblemBody, id: i64 }
+
+@derive(std.Json)
+struct WaitFailure { error: ProblemBody, seconds: u64 }
+
+fn body_of(code: str, message: str) -> ProblemBody {
+    ProblemBody { code: code.clone(), message: message.clone() }
+}
+
+fn refuse(status: u16, code: str, message: str) -> http.Response {
+    json_text(status, std.json.encode(Failure { error: body_of(code, message) }))
+}
+
+fn nothing_here() -> http.Response {
+    refuse(404, "not_found", "There is nothing at this address.")
+}
+
+fn bad_request(message: str) -> http.Response {
+    refuse(400, "bad_request", message)
+}
+
+/// `(status, message)` for every failure of `core`.
+fn explain(e: core.Error) -> (u16, str) {
+    match e {
+        core.Error.NotFound { .. } => (404u16, "There is nothing with this number.")
+        core.Error.InTrash { .. } => (409u16, "This memory is in Trash. Restore it first.")
+        core.Error.NotInTrash { .. } => (409u16, "This memory is not in Trash.")
+        core.Error.Conflict { .. } => (409u16, "This memory was changed while you were editing.")
+        core.Error.ChangedSince { title, .. } => (409u16, "\"$title\" was changed again after this. Undo the later change first.")
+        core.Error.TitleEmpty => (400u16, "The title is empty. Give a short title.")
+        core.Error.TitleTooLong => (400u16, "The title is too long. Use 200 characters at most.")
+        core.Error.TitleBadChar => (400u16, "A title cannot hold [ ] | # a backtick, a line break or hidden characters, or end with a backslash.")
+        core.Error.TitleTaken { .. } => (409u16, "Another memory already has this title.")
+        core.Error.TextTooLarge { .. } => (413u16, "The text is too large. The limit is 1 MB.")
+        core.Error.TooManyLinks { .. } => (400u16, "One memory can link to 1,000 titles at most.")
+        core.Error.LinkerTooLarge { title, .. } => (409u16, "\"$title\" links here and would become too large.")
+        core.Error.RewriteFailed { title, .. } => (409u16, "The links in \"$title\" cannot be rewritten. Change that memory first.")
+        core.Error.SectionBroken => (400u16, "The new text would break a section.")
+        core.Error.NothingToChange => (400u16, "Nothing would change, so nothing was saved.")
+        core.Error.MatchEmpty => (400u16, "Give the piece of text to replace.")
+        core.Error.MatchNone => (400u16, "That piece of text is not there.")
+        core.Error.MatchMany => (400u16, "That piece of text is there more than once.")
+        core.Error.SectionNone => (400u16, "There is no section with that heading.")
+        core.Error.SectionMany { .. } => (400u16, "More than one section has that heading.")
+        core.Error.AlreadyLinked => (409u16, "These are already linked.")
+        core.Error.LinkNotAdded => (400u16, "The link would land inside code, so it was not added.")
+        core.Error.NotRelated => (400u16, "There is no such link under Related.")
+        core.Error.BadMerge => (400u16, "Choose different memories to merge.")
+        core.Error.OwnerOnly => (403u16, "Only the owner can do this.")
+        core.Error.BadName => (400u16, "A name is 1 to 60 visible characters.")
+        core.Error.NameTaken => (409u16, "Another AI already has this name. Choose a different one.")
+        core.Error.CannotUndo => (409u16, "Deleting for good cannot be undone.")
+        core.Error.Purged => (409u16, "A memory in this change was deleted for good, so it cannot be undone.")
+        core.Error.NewerSchema { .. } => (500u16, "The memory file is from a newer Arivu. Update Arivu.")
+        core.Error.NotArivu => (500u16, "The memory file is not one of Arivu's.")
+        core.Error.NotPrivate => (500u16, "Other users can read the memory file. Make it private.")
+        core.Error.Busy => (503u16, "Arivu is busy. Try again.")
+        core.Error.Corrupt => (500u16, "The memory file is damaged. Restore a backup.")
+        core.Error.Database { .. } => (500u16, "Arivu could not use its memory file. Try again.")
+        core.Error.Storage { .. } => (500u16, "Arivu could not use its memory file. Check the disk and try again.")
+    }
+}
+
+fn from_core(e: core.Error) -> http.Response needs { std.sys.Stdio } {
+    let (status, message) = explain(e)
+    let code = e.code()
+    // Only the code: a message may hold a title.
+    if status >= 500 { std.sys.Stdio.eprintln("event=web_error code=$code") }
+    let error = body_of(code, message)
+    match e {
+        core.Error.Conflict { version, title, text, .. } => {
+            let current = Current { version, title: title.clone(), text: text.clone() }
+            json_text(status, std.json.encode(ConflictFailure { error, current }))
+        }
+        core.Error.TitleTaken { id, .. } => json_text(status, std.json.encode(TakenFailure { error, id }))
+        core.Error.NotFound { .. } | core.Error.InTrash { .. } | core.Error.NotInTrash { .. } | core.Error.ChangedSince { .. } |
+            core.Error.TitleEmpty | core.Error.TitleTooLong | core.Error.TitleBadChar | core.Error.TextTooLarge { .. } |
+            core.Error.TooManyLinks { .. } | core.Error.LinkerTooLarge { .. } | core.Error.RewriteFailed { .. } |
+            core.Error.SectionBroken | core.Error.NothingToChange | core.Error.MatchEmpty | core.Error.MatchNone |
+            core.Error.MatchMany | core.Error.SectionNone | core.Error.SectionMany { .. } | core.Error.AlreadyLinked |
+            core.Error.LinkNotAdded | core.Error.NotRelated | core.Error.BadMerge | core.Error.OwnerOnly | core.Error.BadName |
+            core.Error.NameTaken | core.Error.CannotUndo | core.Error.Purged | core.Error.NewerSchema { .. } |
+            core.Error.NotArivu | core.Error.NotPrivate | core.Error.Busy | core.Error.Corrupt | core.Error.Database { .. } |
+            core.Error.Storage { .. } => json_text(status, std.json.encode(Failure { error }))
+    }
+}

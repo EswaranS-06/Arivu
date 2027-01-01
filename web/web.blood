@@ -1,0 +1,159 @@
+/// The website: site files, and who may call the data service.
+///
+/// Everything here can be judged from the head of a request, so a caller who is
+/// not signed in never makes Arivu read a body (signing in apart).
+namespace web
+
+const COOKIE: str = "arivu_session"
+const TOKEN_LEN: u64 = 43
+/// A cookie that outlives signing out: this browser has signed in before.
+const BROWSER_COOKIE: str = "arivu_browser"
+const BROWSER_ID_LEN: u64 = 22
+/// A signing-in or signing-out body is small.
+const SMALL_BODY: u64 = 8192
+/// The browser may keep the cookie this long; the server ends an unused session
+/// after 30 days.
+const COOKIE_SECONDS: u64 = 34560000
+
+pub struct Web {
+    priv site: Site,
+    pub guards: Guards,
+    /// `ARIVU_HTTPS=1`: the cookie is sent over `https` only.
+    priv https: bool,
+    /// The names of `ARIVU_HOST`, in lower case.
+    priv hosts: Vec<str>,
+    priv compact: Compact,
+}
+
+pub fn Web.new(move site: Site, https: bool, move hosts: Vec<str> = [], move compact: Compact = Compact.off()) -> Web {
+    Web { site, guards: Guards {}, https, hosts, compact }
+}
+
+/// A name without its port or final dot, in lower case. Also for `ARIVU_HOST`.
+pub fn host_name(host: str) -> str {
+    let name = std.text.ascii_lower_str(host.trim())
+    let parts = name.split(":")
+    if parts.len() == 2 { name = parts[0].clone() }
+    if name.ends_with(".") { name = name[0..name.len() - 1].clone() }
+    name
+}
+
+/// `[IPv6]` with or without a port.
+fn is_bracketed_ip(host: str) -> bool {
+    let parts = host.split("]")
+    if parts.len() != 2 || !parts[0].starts_with("[") { return false }
+    if !parts[1].is_empty() && !parts[1].starts_with(":") { return false }
+    match http.parse_ip(parts[0][1..parts[0].len()]) {
+        .Some(.V6 { .. }) => true
+        _ => false
+    }
+}
+
+/// Another site can point a name of its own at this machine and so become "the
+/// same origin" in the browser (DNS rebinding). An address cannot be pointed
+/// elsewhere, and other names have to be listed by the owner.
+fn known_host(hosts: Vec<str>, req: http.Request) -> bool {
+    let .Some(host) = req.header("host") else { return false }
+    if host.starts_with("[") { return is_bracketed_ip(host) }
+    let name = host_name(host)
+    if name == "localhost" || hosts.contains(name) { return true }
+    match http.parse_ip(name) {
+        .Some(.V4 { .. }) => true
+        _ => false
+    }
+}
+
+const UNKNOWN_HOST: str = "Arivu does not answer to this name. On the server, add it to the setting ARIVU_HOST and start Arivu again."
+
+fn unknown_host(path: str) -> http.Response {
+    if is_api(path) { return refuse(403, "unknown_host", UNKNOWN_HOST) }
+    secured(http.Response.text(403, UNKNOWN_HOST.clone()))
+}
+
+/// The path as sent, not decoded. One that is not text matches nothing.
+fn path_of(req: http.Request) -> str {
+    match (try std.text.from_utf8_slice(req.path())) {
+        .Ok(path) => path
+        .Err(_) => "?"
+    }
+}
+
+fn is_api(path: str) -> bool { path == "/api" || path.starts_with("/api/") }
+
+fn reads(req: http.Request) -> bool { req.method() is .Get | .Head }
+
+/// The session token of the cookie, if it has the shape of one.
+fn token_of(req: http.Request) -> Option<str> {
+    let .Some(header) = req.header("cookie") else { return .None }
+    let .Some(token) = http.Cookie.get(header, COOKIE) else { return .None }
+    if token.len() != TOKEN_LEN { return .None }
+    .Some(token)
+}
+
+fn signed_in(mut store: core.Store, req: http.Request) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { core.Error }
+{
+    let .Some(token) = token_of(req) else { return false }
+    store.session_check(auth.fingerprint(token))?
+}
+
+/// An `Origin` must name the host the request was sent to.
+fn same_origin(req: http.Request) -> bool {
+    let .Some(origin) = req.header("origin") else { return true }
+    let .Some(host) = req.header("host") else { return false }
+    let origin = std.text.ascii_lower_str(origin)
+    let host = std.text.ascii_lower_str(host)
+    origin == "http://$host" || origin == "https://$host"
+}
+
+/// Why an `/api` request may not go on, if it may not.
+fn refusal(mut store: core.Store, path: str, req: http.Request) -> Option<http.Response>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    // A page on another site can send neither this header nor our `Origin`.
+    if !reads(req) && ((req.header("x-arivu") ?? "") != "1" || !same_origin(req)) {
+        return .Some(refuse(403, "forbidden", "This request did not come from Arivu's own page."))
+    }
+    // Only these two may be called without a session, each by its own method: any
+    // other request is refused before its body is read.
+    if (path == "/api/session" && reads(req)) || (path == "/api/login" && req.method() is .Post) { return .None }
+    match (try signed_in(mut store, req)) {
+        .Ok(found) => if found { .None } else { .Some(refuse(401, "signed_out", "Sign in first.")) }
+        .Err(e) => .Some(from_core(e))
+    }
+}
+
+/// The answer, if the head is enough to give it. `.None` means: read the body,
+/// then call `handle`.
+pub fn Web.head(mut w: Web, mut store: core.Store, req: http.Request) -> Option<http.Response>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio }
+{
+    let path = path_of(req)
+    if !known_host(w.hosts, req) { return .Some(unknown_host(path)) }
+    if !is_api(path) || reads(req) { return .Some(w.handle(mut store, req)) }
+    if refusal(mut store, path, req) is .Some(answer) { return .Some(answer) }
+    let small = path == "/api/login" || path == "/api/logout"
+    if small && (req.head.chunked || req.head.content_length > SMALL_BODY) {
+        return .Some(refuse(413, "too_large", "That request is too large."))
+    }
+    .None
+}
+
+/// The answer to any request that is not for `/mcp` or `/healthz`. It checks
+/// again: a session may have ended while the body arrived.
+pub fn Web.handle(mut w: Web, mut store: core.Store, req: http.Request) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio }
+{
+    let path = path_of(req)
+    if !known_host(w.hosts, req) { return unknown_host(path) }
+    if !is_api(path) {
+        if !reads(req) { return missing_file() }
+        return w.site.serve(path, req)
+    }
+    if refusal(mut store, path, req) is .Some(answer) { return answer }
+    try { w.api(mut store, path, req)? } catch {
+        Bad { message } => bad_request(message)
+        e => from_core(e)
+    }
+}

@@ -1,6 +1,6 @@
 /// The single write path. Every change, whatever the call, goes through
-/// `create_memory` or `apply`, which save the memory, its new version and its
-/// links together. A word or meaning index belongs in `reindex`.
+/// `create_memory` or `apply`, which save the memory, its new version, its
+/// links and its search passages together (`reindex`).
 namespace core
 
 /// What a version records about a memory.
@@ -28,7 +28,7 @@ struct Edit { id: i64, state: State, origin: Option<i64> }
 /// The change being written.
 struct Ctx { change: i64, actor_id: Option<i64>, actor_name: str, now: i64 }
 
-fn kind_name(kind: Kind) -> str {
+pub fn kind_name(kind: Kind) -> str {
     match kind {
         .Create => "create"
         .Update => "update"
@@ -147,7 +147,9 @@ fn require_free(mut db: bsqlite.Database, title: str) needs { std.sys.Fs } fails
 /// transaction as the change.
 fn reindex(mut db: bsqlite.Database, id: i64, state: State) needs { std.sys.Fs } fails { Error } {
     let _ = exec(mut db, "DELETE FROM link WHERE source = ?", [int(id)])?
+    unindex(mut db, id)?
     if state.trashed.is_some() { return }
+    index_memory(mut db, id, state.title, state.text)?
     // Once for each title, however often it is written; the first spelling wins.
     for link in link_targets_in(state.text) {
         let _ = exec(
