@@ -1,0 +1,12 @@
+/// The ten memory tools, two prompts and what a read-only key may do. No web code.
+Package {
+    name: "mcp_tools"
+    src: "."
+    caps: [.Clock, .Fs, .Random, .Stdio]
+    test_caps: [.Env]
+    test_deps: [Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }]
+    deps: [
+        Dep { name: "core", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "mcp", source: .Blood }
+    ]
+}

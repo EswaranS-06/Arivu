@@ -1,0 +1,281 @@
+/// The single write path. Every change, whatever the call, goes through
+/// `create_memory` or `apply`, which save the memory, its new version and its
+/// links together. A word or meaning index belongs in `reindex`.
+namespace core
+
+/// What a version records about a memory.
+struct State {
+    title: str,
+    text: str,
+    trashed: Option<i64>,
+    merged_into: Option<i64>,
+}
+
+/// `origin` is the number of the version whose content this one has. It differs
+/// from `version` only after an undo, which is how undo tells real later changes
+/// from ones already taken back.
+struct Current {
+    id: i64,
+    version: i64,
+    origin: i64,
+    created: i64,
+    updated: i64,
+    state: State,
+}
+
+struct Edit { id: i64, state: State, origin: Option<i64> }
+
+/// The change being written.
+struct Ctx { change: i64, actor_id: Option<i64>, actor_name: str, now: i64 }
+
+fn kind_name(kind: Kind) -> str {
+    match kind {
+        .Create => "create"
+        .Update => "update"
+        .Alter => "alter"
+        .Append => "append"
+        .Rename => "rename"
+        .LinkAdd => "link_add"
+        .LinkRemove => "link_remove"
+        .Merge => "merge"
+        .Remove => "remove"
+        .Restore => "restore"
+        .Purge => "purge"
+        .EmptyTrash => "empty_trash"
+        .Undo => "undo"
+    }
+}
+
+fn kind_of(name: str) -> Kind fails { Error } {
+    match name {
+        "create" => Kind.Create
+        "update" => Kind.Update
+        "alter" => Kind.Alter
+        "append" => Kind.Append
+        "rename" => Kind.Rename
+        "link_add" => Kind.LinkAdd
+        "link_remove" => Kind.LinkRemove
+        "merge" => Kind.Merge
+        "remove" => Kind.Remove
+        "restore" => Kind.Restore
+        "purge" => Kind.Purge
+        "empty_trash" => Kind.EmptyTrash
+        "undo" => Kind.Undo
+        _ => fail Error.Corrupt
+    }
+}
+
+/// The owner has no id.
+fn actor_parts(actor: Actor) -> (Option<i64>, str) {
+    match actor {
+        .Owner => (Option.None, "")
+        .Connection { id, name } => (Option.Some(id), name.clone())
+    }
+}
+
+fn begin_change(mut db: bsqlite.Database, actor: Actor, kind: Kind, undoes: Option<i64>) -> Ctx
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { Error }
+{
+    let (actor_id, actor_name) = actor_parts(actor)
+    let now = std.sys.Clock.wall().ns
+    let _ = exec(
+        mut db,
+        "INSERT INTO change (kind, actor_id, actor_name, time, undoes, touched) VALUES (?, ?, ?, ?, ?, 0)",
+        [txt(kind_name(kind)), opt_int(actor_id), txt(actor_name), int(now), opt_int(undoes)],
+    )?
+    Ctx { change: db.last_insert_rowid(), actor_id, actor_name, now }
+}
+
+fn set_touched(mut db: bsqlite.Database, ctx: Ctx, count: u64) needs { std.sys.Fs } fails { Error } {
+    let _ = exec(mut db, "UPDATE change SET touched = ? WHERE id = ?", [int(count.to_i64()), int(ctx.change)])?
+}
+
+fn load(mut db: bsqlite.Database, id: i64) -> Current needs { std.sys.Fs } fails { Error } {
+    let rows = query(
+        mut db,
+        "SELECT version, origin, created, updated, title, text, trashed, merged_into FROM memory WHERE id = ?",
+        [int(id)],
+    )?
+    if rows.is_empty() { fail Error.NotFound { id } }
+    let state = State {
+        title: col_str(rows, 0, 4)?,
+        text: col_str(rows, 0, 5)?,
+        trashed: col_opt_int(rows, 0, 6)?,
+        merged_into: col_opt_int(rows, 0, 7)?,
+    }
+    Current {
+        id,
+        version: col_int(rows, 0, 0)?,
+        origin: col_int(rows, 0, 1)?,
+        created: col_int(rows, 0, 2)?,
+        updated: col_int(rows, 0, 3)?,
+        state,
+    }
+}
+
+fn check_version(current: Current, version: i64) fails { Error } {
+    if current.version != version {
+        fail Error.Conflict {
+            id: current.id,
+            version: current.version,
+            title: current.state.title.clone(),
+            text: current.state.text.clone(),
+        }
+    }
+}
+
+/// The live memory the caller read at `version`.
+fn expect_live(mut db: bsqlite.Database, id: i64, version: Option<i64>) -> Current needs { std.sys.Fs } fails { Error } {
+    let current = load(mut db, id)?
+    if version is .Some(read) { check_version(current, read)? }
+    if current.state.trashed.is_some() { fail Error.InTrash { id } }
+    current
+}
+
+fn live_with_title(mut db: bsqlite.Database, title: str) -> Option<i64> needs { std.sys.Fs } fails { Error } {
+    scalar(mut db, "SELECT id FROM memory WHERE fold = ? AND trashed IS NULL", [txt(fold_title(title))])?
+}
+
+fn require_free(mut db: bsqlite.Database, title: str) needs { std.sys.Fs } fails { Error } {
+    if live_with_title(mut db, title)? is .Some(id) {
+        fail Error.TitleTaken { id, title: title.clone() }
+    }
+}
+
+/// Rebuilds everything derived from one memory's live text, inside the same
+/// transaction as the change.
+fn reindex(mut db: bsqlite.Database, id: i64, state: State) needs { std.sys.Fs } fails { Error } {
+    let _ = exec(mut db, "DELETE FROM link WHERE source = ?", [int(id)])?
+    if state.trashed.is_some() { return }
+    // Once for each title, however often it is written; the first spelling wins.
+    for link in link_targets_in(state.text) {
+        let _ = exec(
+            mut db,
+            "INSERT INTO link (source, fold, written) VALUES (?, ?, ?)",
+            [int(id), txt(link.fold), txt(link.written)],
+        )?
+    }
+}
+
+fn save_version(mut db: bsqlite.Database, ctx: Ctx, id: i64, number: i64, origin: i64, state: State)
+    needs { std.sys.Fs }
+    fails { Error }
+{
+    let _ = exec(
+        mut db,
+        "INSERT INTO version (memory, number, origin, title, text, trashed, merged_into, actor_id, actor_name, time, change) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            int(id),
+            int(number),
+            int(origin),
+            txt(state.title),
+            txt(state.text),
+            opt_int(state.trashed),
+            opt_int(state.merged_into),
+            opt_int(ctx.actor_id),
+            txt(ctx.actor_name),
+            int(ctx.now),
+            int(ctx.change),
+        ],
+    )?
+    reindex(mut db, id, state)?
+}
+
+fn create_memory(mut db: bsqlite.Database, ctx: Ctx, state: State) -> i64 needs { std.sys.Fs } fails { Error } {
+    require_free(mut db, state.title)?
+    let _ = exec(
+        mut db,
+        "INSERT INTO memory (title, fold, text, version, origin, created, updated) VALUES (?, ?, ?, 1, 1, ?, ?)",
+        [txt(state.title), txt(fold_title(state.title)), txt(state.text), int(ctx.now), int(ctx.now)],
+    )?
+    let id = db.last_insert_rowid()
+    save_version(mut db, ctx, id, 1, 1, state)?
+    id
+}
+
+/// Writes all edits of a change, one new version each, in the order given.
+fn apply(mut db: bsqlite.Database, ctx: Ctx, edits: [Edit]) -> Vec<Ref> needs { std.sys.Fs } fails { Error } {
+    // Take every edited memory out of the live titles first, so titles can move
+    // between them without clashing half way through.
+    for i in 0..edits.len() {
+        let _ = exec(mut db, "UPDATE memory SET trashed = 0 WHERE id = ?", [int(edits[i].id)])?
+    }
+    let written: Vec<Ref> = []
+    for i in 0..edits.len() {
+        let id = edits[i].id
+        let current = load(mut db, id)?
+        if edits[i].state.trashed.is_none() { require_free(mut db, edits[i].state.title)? }
+        let number = current.version + 1
+        let origin = edits[i].origin ?? number
+        let _ = exec(
+            mut db,
+            "UPDATE memory SET title = ?, fold = ?, text = ?, version = ?, origin = ?, updated = ?, trashed = ?, merged_into = ? WHERE id = ?",
+            [
+                txt(edits[i].state.title),
+                txt(fold_title(edits[i].state.title)),
+                txt(edits[i].state.text),
+                int(number),
+                int(origin),
+                int(ctx.now),
+                opt_int(edits[i].state.trashed),
+                opt_int(edits[i].state.merged_into),
+                int(id),
+            ],
+        )?
+        save_version(mut db, ctx, id, number, origin, edits[i].state)?
+        written.push(Ref { id, version: number })
+    }
+    set_touched(mut db, ctx, edits.len())?
+    written
+}
+
+/// One new change with these edits. The first one is the memory the caller named.
+fn commit(mut db: bsqlite.Database, actor: Actor, kind: Kind, edits: [Edit]) -> Written
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { Error }
+{
+    let ctx = begin_change(mut db, actor, kind, .None)?
+    let written = apply(mut db, ctx, edits)?
+    let .Some(first) = written.get_view(0) else { fail Error.Corrupt }
+    Written { id: first.id, version: first.version, change: ctx.change }
+}
+
+/// `text` of memory `id` with its links to `old` pointing at `new_title`,
+/// checked to hold the intended links and not to grow too far.
+fn repointed(id: i64, title: str, text: str, old: [str], new_title: str) -> str fails { Error } {
+    let .Some(out) = rewrite_links(text, old, new_title) else {
+        fail Error.RewriteFailed { id, title: title.clone() }
+    }
+    if out.len() > text.len() && out.len() > MAX_TEXT_BYTES + REWRITE_SLACK {
+        fail Error.LinkerTooLarge { id, title: title.clone() }
+    }
+    out
+}
+
+/// Edits that repoint links in every other live memory naming one of `old`.
+/// Memories in `skip` are being written anyway.
+fn repoint(mut db: bsqlite.Database, old: [str], new_title: str, skip: [i64], mut edits: Vec<Edit>)
+    needs { std.sys.Fs }
+    fails { Error }
+{
+    let seen: Set<i64> = Set.new()
+    for i in 0..skip.len() { let _ = seen.insert(skip[i]) }
+    for i in 0..old.len() {
+        let rows = query(mut db, "SELECT source FROM link WHERE fold = ? ORDER BY source", [txt(old[i])])?
+        for r in 0..rows.len() {
+            let id = col_int(rows, r, 0)?
+            if !seen.insert(id) { continue }
+            let current = load(mut db, id)?
+            let text = repointed(id, current.state.title, current.state.text, old, new_title)?
+            if text == current.state.text { continue }
+            let state = State {
+                title: current.state.title.clone(),
+                text,
+                trashed: current.state.trashed,
+                merged_into: current.state.merged_into,
+            }
+            edits.push(Edit { id, state, origin: .None })
+        }
+    }
+}

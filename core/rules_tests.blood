@@ -1,0 +1,631 @@
+/// One group per memory rule; each test name starts with the rule number.
+namespace core
+
+test "r1 every change keeps the old text as a version" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        let a = add(mut s, "A", "one")?
+        let b = s.update(ME, at(a), .None, .Some("two"))?
+        let _ = s.alter(ME, at(b), "two", "three")?
+        assert b.version == 2
+        assert b.change != a.change
+        assert s.read_version(a.id, 1)?.text == "one"
+        assert s.read_version(a.id, 2)?.text == "two"
+        assert s.read_version(a.id, 3)?.text == "three"
+        assert code_of(try s.read_version(a.id, 4)) == "not_found"
+        assert broken_invariant(mut s)? == ""
+    }
+}
+
+test "r1 a failure half way through a rename changes nothing" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        let a = add(mut s, "Alpha", "x")?
+        let _ = add(mut s, "One", "[[Alpha]]")?
+        let _ = add(mut s, "Two", "[[Alpha]]")?
+        let three = add(mut s, "Three", "[[Alpha]]")?
+        run(mut s.db, "CREATE TRIGGER boom BEFORE INSERT ON version WHEN NEW.memory = ${three.id} BEGIN SELECT RAISE(ABORT, 'boom'); END")?
+        let before = everything(mut s)?
+        assert code_of(try s.rename(ME, at(a), "Beta")) == "database"
+        assert everything(mut s)? == before
+        assert !s.db.is_in_transaction()
+        run(mut s.db, "DROP TRIGGER boom")?
+        assert code_of(try s.rename(ME, at(a), "Beta")) == "ok"
+    }
+}
+
+test "r1 a failure while indexing links leaves no memory, version or change" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        run(mut s.db, "CREATE TRIGGER boom BEFORE INSERT ON link WHEN NEW.fold = 'bad' BEGIN SELECT RAISE(ABORT, 'boom'); END")?
+        let before = everything(mut s)?
+        assert code_of(try s.create(ME, "A", "[[good]] [[bad]]")) == "database"
+        assert everything(mut s)? == before
+    }
+}
+
+test "r1 a typed error half way through a rename changes nothing" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        let a = add(mut s, "A", "x")?
+        let _ = add(mut s, "Small", "[[A]]")?
+        let _ = add(mut s, "Big", repeated("[[A]] ", MAX_TEXT_BYTES - 16))?
+        let before = everything(mut s)?
+        assert code_of(try s.rename(ME, at(a), "A much longer title")) == "linker_too_large"
+        assert everything(mut s)? == before
+    }
+}
+
+test "r2 versions and changes record who did it, with the name at that time" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        let a = s.create(bot(), "A", "one")?
+        let renamed = Actor.Connection { id: 7, name: "Claude web" }
+        let b = s.append(renamed, a.id, .None, "two")?
+        let _ = s.append(ME, a.id, .Some(b.version), "three")?
+        let history = s.history(a.id, Page {})?
+        assert history.len() == 3
+        assert history[0].actor is .Owner
+        let .Connection { id, name } = history[1].actor else { assert false; return }
+        assert id == 7 && name == "Claude web"
+        let .Connection { name: first, .. } = history[2].actor else { assert false; return }
+        assert first == "Claude"
+        let changes = s.changes(Page { limit: 1, offset: 2 })?
+        assert changes.len() == 1
+        assert changes[0].kind is .Create
+        assert changes[0].actor is .Connection { .. }
+        assert changes[0].memories[0].id == a.id
+    }
+}
+
+test "r3 two writers holding the same version cannot overwrite each other" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let first = open(dir)?
+        defer close(move first)
+        let second = open(dir)?
+        defer close(move second)
+        let a = add(mut first, "A", "start")?
+        let seen = at(a)
+        let _ = first.update(ME, seen, .None, .Some("from the first"))?
+        let .Err(e) = try second.update(bot(), seen, .None, .Some("from the second")) else { assert false; return }
+        let .Conflict { id, version, title, text } = e else { assert false; return }
+        assert id == a.id && version == 2 && title == "A" && text == "from the first"
+        assert text_of(mut second, a.id)? == "from the first"
+        assert broken_invariant(mut second)? == ""
+    }
+}
+
+test "r3 every call that takes a version refuses a stale one" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        let a = add(mut s, "A", "# H\nword\n\n## Related\n\n- [[X]]\n")?
+        let b = add(mut s, "B", "b")?
+        let old = at(a)
+        let now = s.append(ME, a.id, .None, "more\n")?
+        let before = everything(mut s)?
+        assert code_of(try s.alter(ME, old, "word", "w")) == "conflict"
+        assert code_of(try s.alter_section(ME, old, "H", "w")) == "conflict"
+        assert code_of(try s.update(ME, old, .None, .Some("w"))) == "conflict"
+        assert code_of(try s.append(ME, a.id, .Some(old.version), "w")) == "conflict"
+        assert code_of(try s.link_add(ME, a.id, .Some(old.version), "Y")) == "conflict"
+        assert code_of(try s.link_remove(ME, old, "X")) == "conflict"
+        assert code_of(try s.remove(ME, old)) == "conflict"
+        assert code_of(try s.rename(ME, old, "C")) == "conflict"
+        assert code_of(try s.merge(ME, old, [at(b)], "M", "m")) == "conflict"
+        assert code_of(try s.merge(ME, at(b), [old], "M", "m")) == "conflict"
+        assert code_of(try s.rename(ME, Ref { id: a.id, version: now.version + 1 }, "C")) == "conflict"
+        assert everything(mut s)? == before
+        assert code_of(try s.append(ME, a.id, .None, "safe")) == "ok"
+    }
+}
+
+test "r4 titles are trimmed, limited and unique ignoring case" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        let a = add(mut s, "  \u{a0}Ärger Notes\t ", "")?
+        assert s.read(a.id)?.title == "Ärger Notes"
+        assert code_of(try s.create(ME, "ärger NOTES", "")) == "title_taken"
+        assert code_of(try s.create(ME, "   ", "")) == "title_empty"
+        for bad in ["a[b", "a]b", "a|b", "a#b", "a\nb", "a\rb", "a\tb", "a\0b", "a\u{2028}b"] {
+            assert code_of(try s.create(ME, bad, "")) == "title_bad_char"
+        }
+        let long = ""
+        for _ in 0..200u64 { long.push("த") }
+        assert code_of(try s.create(ME, long, "")) == "ok"
+        long.push("x")
+        assert code_of(try s.create(ME, long, "")) == "title_too_long"
+        let b = add(mut s, "B", "")?
+        assert code_of(try s.rename(ME, at(b), "ÄRGER notes")) == "title_taken"
+        assert code_of(try s.rename(ME, at(a), "ärger notes")) == "ok"
+        assert s.find("ÄRGER NOTES")? == .Some(a.id)
+    }
+}
+
+test "r4 text over 1 MB is refused by every writing call" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        let full = "z"
+        while full.len() < MAX_TEXT_BYTES { full.push("z") }
+        let a = add(mut s, "A", full)?
+        assert code_of(try s.append(ME, a.id, .None, "z")) == "text_too_large"
+        assert code_of(try s.alter_section(ME, at(a), "H", "z")) == "section_none"
+        let over = full.clone()
+        over.push("z")
+        assert code_of(try s.create(ME, "B", over)) == "text_too_large"
+        assert code_of(try s.update(ME, at(a), .None, .Some(over))) == "text_too_large"
+        assert text_of(mut s, a.id)?.len() == MAX_TEXT_BYTES
+    }
+}
+
+test "r4 Tamil titles and text come back byte for byte" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let title = "தமிழ் குறிப்புகள்"
+        let text = "வணக்கம் [[தமிழ் குறிப்புகள்]] 👩‍💻\r\n  trailing  \r\n\ttab\0nul é e\u{301}\n\n"
+        let id: i64 = 0
+        {
+            let s = open(dir)?
+            defer close(move s)
+            id = add(mut s, title, text)?.id
+        }
+        let s = open(dir)?
+        defer close(move s)
+        let got = s.read(id)?
+        assert got.title == title
+        assert got.text == text
+        assert s.read_version(id, 1)?.text == text
+        assert s.links_of(id)?.out[0].id == id
+        assert s.find(title)? == .Some(id)
+    }
+}
+
+fn titles_in(text: str) -> str {
+    let out = ""
+    for link in scan(text).links {
+        out.push(link.written)
+        out.push(";")
+    }
+    out
+}
+
+test "r5 the three link forms are read" {
+    assert titles_in("[[A]] [[B|label]] [[C#Head]] [[D#Head|label]] [[ E ]] | [[F\\|x]] |") == "A;B;C;D;E;F;"
+    assert titles_in("[[]] [[#h]] [[ |x]] [[a[b]] [A] [[open\nclose]] \\[[no]]") == ""
+    assert titles_in("[[[G]]] [[தமிழ்]]") == "G;தமிழ்;"
+}
+
+test "r5 links inside code spans and fenced code are ignored" {
+    assert titles_in("`[[a]]` ``x ` [[b]]`` [[C]]") == "C;"
+    assert titles_in("`one\n[[d]]\ntwo` [[E]]") == "E;"
+    assert titles_in("lone ` tick [[F]]\n\nnext ` [[G]]") == "F;G;"
+    assert titles_in("```\n[[a]]\n```\n[[B]]\n~~~~\n[[c]]\n~~~\n[[c]]\n~~~~\n[[D]]") == "B;D;"
+    assert titles_in("```rust\n[[a]]\n") == ""
+    assert titles_in("> ```\n> [[a]]\n> ```\n> [[B]]\n```\n[[c]]\n```") == "B;"
+    assert titles_in("> ```\n> [[a]]\n[[B]] after the quote ends") == "B;"
+    assert titles_in("- item\n\n      ```\n      [[a]]\n      ```\n- [[B]]") == "B;"
+    assert titles_in("    ```\n[[A]] a stray indented fence hides nothing") == "A;"
+    assert titles_in("- ```\n  [[a]]\n  ```\n[[B]]") == "B;"
+    assert titles_in("[[With `tick`]] and \\` [[H]] `") == "H;"
+}
+
+test "r5 a link to a missing title connects when it is created, renamed or restored" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        let a = add(mut s, "A", "[[Later]] [[later]] `[[Code]]`")?
+        assert s.links_of(a.id)?.not_written.len() == 1
+        assert s.links_of(a.id)?.not_written[0] == "Later"
+        let later = add(mut s, "LATER", "")?
+        assert s.links_of(a.id)?.out[0].id == later.id
+        assert s.links_of(later.id)?.incoming[0].id == a.id
+        let gone = s.remove(ME, at(later))?
+        assert s.links_of(a.id)?.not_written.len() == 1
+        assert s.links_of(later.id)?.incoming.is_empty()
+        let other = add(mut s, "Other", "")?
+        let named = s.rename(ME, at(other), "Later")?
+        assert s.links_of(a.id)?.out[0].id == other.id
+        let _ = s.rename(ME, at(named), "Elsewhere")?
+        // The rename moved the link along with the memory.
+        assert text_of(mut s, a.id)? == "[[Elsewhere]] [[Elsewhere]] `[[Code]]`"
+        let _ = s.update(ME, Ref { id: a.id, version: 2 }, .None, .Some("[[Later]]"))?
+        assert s.links_of(a.id)?.not_written.len() == 1
+        let _ = s.restore(ME, gone.id)?
+        assert s.links_of(a.id)?.out[0].id == later.id
+        assert broken_invariant(mut s)? == ""
+    }
+}
+
+test "r6 rename rewrites every link, keeping label and heading, as one change" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        let a = add(mut s, "Old", "self [[Old]] and [[old#Top|me]]")?
+        let b = add(mut s, "B", "[[ old ]] [[OLD|x]] `[[Old]]` [[Older]]\n```\n[[Old]]\n```\n")?
+        let c = add(mut s, "C", "no link to Old")?
+        let renamed = s.rename(bot(), at(a), "New name")?
+        assert text_of(mut s, a.id)? == "self [[New name]] and [[New name#Top|me]]"
+        assert text_of(mut s, b.id)? == "[[ New name ]] [[New name|x]] `[[Old]]` [[Older]]\n```\n[[Old]]\n```\n"
+        assert s.read(c.id)?.version == 1
+        assert s.read(b.id)?.version == 2
+        let change = s.changes(Page { limit: 1 })?
+        assert change[0].id == renamed.change
+        assert change[0].memories.len() == 2
+        assert s.links_of(a.id)?.incoming.len() == 2
+        assert broken_invariant(mut s)? == ""
+    }
+}
+
+test "r6 update with a new title repoints links too" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        let a = add(mut s, "A", "")?
+        let b = add(mut s, "B", "[[A]]")?
+        let _ = s.update(ME, at(a), .Some("Z"), .Some("now [[A]]"))?
+        assert text_of(mut s, a.id)? == "now [[Z]]"
+        assert text_of(mut s, b.id)? == "[[Z]]"
+        assert code_of(try s.update(ME, at(b), .None, .None)) == "nothing_to_change"
+    }
+}
+
+test "r7 remove and restore, with a new title when the old one is taken" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        let a = add(mut s, "Name", "first")?
+        assert code_of(try s.restore(ME, a.id)) == "not_in_trash"
+        let gone = s.remove(bot(), at(a))?
+        assert s.list(Page {})?.is_empty()
+        assert s.list_trash(Page {})?[0].id == a.id
+        assert code_of(try s.append(ME, a.id, .None, "x")) == "in_trash"
+        assert code_of(try s.remove(ME, at(gone))) == "in_trash"
+        let b = add(mut s, "name", "second")?
+        let .Err(e) = try s.restore(ME, a.id) else { assert false; return }
+        let .TitleTaken { id, .. } = e else { assert false; return }
+        assert id == b.id
+        assert s.read(a.id)?.trashed.is_some()
+        let back = s.restore(ME, a.id, .Some("Name (old)"))?
+        assert back.version == 3
+        assert s.read(a.id)?.title == "Name (old)"
+        assert text_of(mut s, a.id)? == "first"
+        assert broken_invariant(mut s)? == ""
+    }
+}
+
+test "r7 only the owner can delete for good, and only from Trash" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        let a = add(mut s, "A", "secret")?
+        let b = add(mut s, "B", "[[A]]")?
+        let c = add(mut s, "C", "")?
+        assert code_of(try s.purge(ME, a.id)) == "not_in_trash"
+        let _ = s.remove(ME, at(a))?
+        let _ = s.remove(ME, at(c))?
+        assert code_of(try s.purge(bot(), a.id)) == "owner_only"
+        assert code_of(try s.empty_trash(bot())) == "owner_only"
+        assert s.list_trash(Page {})?.len() == 2
+        let purge = s.purge(ME, a.id)?
+        assert code_of(try s.read(a.id)) == "not_found"
+        assert s.history(a.id, Page {})?.is_empty()
+        assert code_of(try s.undo(ME, purge)) == "cannot_undo"
+        let emptied = s.empty_trash(ME)?
+        assert emptied.count == 1
+        assert code_of(try s.undo(ME, emptied.change)) == "cannot_undo"
+        assert s.empty_trash(ME)?.change == 0
+        assert s.list_trash(Page {})?.is_empty()
+        assert s.links_of(b.id)?.not_written.len() == 1
+        // A later memory never reuses the number of a deleted one.
+        assert add(mut s, "A", "")?.id > c.id
+        assert broken_invariant(mut s)? == ""
+    }
+}
+
+test "r8 merge moves sources to Trash, repoints links and reports lost ones" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        let a = add(mut s, "A", "[[B]] [[Keep]] [[Lost]]")?
+        let b = add(mut s, "B", "[[A]] [[B]] [[Also lost|x]]")?
+        let c = add(mut s, "C", "see [[B#part|label]] and [[A]]")?
+        let merged = s.merge(bot(), at(a), [at(b)], "AB", "both [[B]] [[A]] [[keep]]")?
+        assert merged.written.id == a.id
+        assert merged.written.version == 2
+        assert merged.links_missing.len() == 2
+        assert merged.links_missing[0] == "Lost" && merged.links_missing[1] == "Also lost"
+        assert text_of(mut s, a.id)? == "both [[AB]] [[AB]] [[keep]]"
+        assert text_of(mut s, c.id)? == "see [[AB#part|label]] and [[AB]]"
+        let gone = s.read(b.id)?
+        assert gone.trashed.is_some() && gone.merged_into == .Some(a.id)
+        assert gone.text == "[[A]] [[B]] [[Also lost|x]]"
+        assert s.links_of(a.id)?.incoming.len() == 2
+        assert broken_invariant(mut s)? == ""
+    }
+}
+
+test "r8 two memories linking to each other can take a source's title" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        let a = add(mut s, "A", "[[B]]")?
+        let b = add(mut s, "B", "[[A]]")?
+        let merged = s.merge(ME, at(a), [at(b)], "B", "[[A]] and [[B]]")?
+        assert s.read(a.id)?.title == "B"
+        assert text_of(mut s, a.id)? == "[[B]] and [[B]]"
+        assert merged.links_missing.is_empty()
+        assert broken_invariant(mut s)? == ""
+        let _ = s.undo(ME, merged.written.change)?
+        assert s.read(a.id)?.title == "A" && text_of(mut s, a.id)? == "[[B]]"
+        assert s.read(b.id)?.title == "B" && text_of(mut s, b.id)? == "[[A]]"
+        assert broken_invariant(mut s)? == ""
+    }
+}
+
+test "r8 bad merges change nothing" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        let a = add(mut s, "A", "a")?
+        let b = add(mut s, "B", "b")?
+        let c = add(mut s, "C", "c")?
+        let before = everything(mut s)?
+        assert code_of(try s.merge(ME, at(a), [], "M", "m")) == "bad_merge"
+        assert code_of(try s.merge(ME, at(a), [at(a)], "M", "m")) == "bad_merge"
+        assert code_of(try s.merge(ME, at(a), [at(b), at(b)], "M", "m")) == "bad_merge"
+        assert code_of(try s.merge(ME, at(a), [at(b)], "c", "m")) == "title_taken"
+        assert code_of(try s.merge(ME, at(a), [at(b), Ref { id: c.id, version: 9 }], "M", "m")) == "conflict"
+        assert code_of(try s.merge(ME, at(a), [Ref { id: 99, version: 1 }], "M", "m")) == "not_found"
+        assert everything(mut s)? == before
+    }
+}
+
+test "r9 undo of a rename restores every memory, and can be undone" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        let a = add(mut s, "A", "self [[A]]")?
+        let b = add(mut s, "B", "[[a|x]]")?
+        let renamed = s.rename(ME, at(a), "Z")?
+        let undone = s.undo(bot(), renamed.change)?
+        assert undone.memories.len() == 2
+        assert s.read(a.id)?.title == "A"
+        assert text_of(mut s, a.id)? == "self [[A]]"
+        assert text_of(mut s, b.id)? == "[[a|x]]"
+        assert s.read(b.id)?.version == 3
+        let changes = s.changes(Page { limit: 1 })?
+        assert changes[0].kind is .Undo && changes[0].undoes == .Some(renamed.change)
+        let _ = s.undo(ME, undone.change)?
+        assert s.read(a.id)?.title == "Z"
+        assert text_of(mut s, b.id)? == "[[Z|x]]"
+        // The rename is in force again, so it cannot be undone from its own entry twice.
+        assert broken_invariant(mut s)? == ""
+    }
+}
+
+test "r9 undo of a merge, and undo of that undo" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        let a = add(mut s, "A", "a [[B]]")?
+        let b = add(mut s, "B", "b [[B]]")?
+        let c = add(mut s, "C", "[[B|bee]]")?
+        let before = snapshot(mut s)?
+        let merged = s.merge(ME, at(a), [at(b)], "M", "both")?
+        let after = snapshot(mut s)?
+        let undone = s.undo(ME, merged.written.change)?
+        assert same_as_before(snapshot(mut s)?.view_of(), before.view_of())
+        assert broken_invariant(mut s)? == ""
+        let _ = s.undo(ME, undone.change)?
+        assert same_as_before(snapshot(mut s)?.view_of(), after.view_of())
+        assert text_of(mut s, c.id)? == "[[M|bee]]"
+        assert broken_invariant(mut s)? == ""
+    }
+}
+
+test "r9 undo is refused after a later change to any touched memory" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        let a = add(mut s, "A", "")?
+        let b = add(mut s, "B", "[[A]]")?
+        let renamed = s.rename(ME, at(a), "Z")?
+        let later = s.append(ME, b.id, .None, "more")?
+        let before = everything(mut s)?
+        let .Err(e) = try s.undo(ME, renamed.change) else { assert false; return }
+        let .ChangedSince { id, title } = e else { assert false; return }
+        assert id == b.id && title == "B"
+        assert everything(mut s)? == before
+        // Taking the later change back makes the rename undoable again.
+        let _ = s.undo(ME, later.change)?
+        assert code_of(try s.undo(ME, renamed.change)) == "ok"
+        assert code_of(try s.undo(ME, renamed.change)) == "changed_since"
+        assert code_of(try s.undo(ME, 999)) == "not_found"
+    }
+}
+
+test "r9 undoing a create trashes it; undo respects titles and purges" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        let a = add(mut s, "A", "text")?
+        let undone = s.undo(ME, a.change)?
+        assert s.read(a.id)?.trashed.is_some()
+        assert text_of(mut s, a.id)? == "text"
+        let _ = s.undo(ME, undone.change)?
+        assert s.read(a.id)?.trashed.is_none()
+
+        let removed = s.remove(ME, Ref { id: a.id, version: s.read(a.id)?.version })?
+        let other = add(mut s, "a", "")?
+        assert code_of(try s.undo(ME, removed.change)) == "title_taken"
+        assert s.read(a.id)?.trashed.is_some()
+
+        let renamed = s.rename(ME, at(other), "Other")?
+        let b = add(mut s, "B", "[[Other]]")?
+        let second = s.rename(ME, at(renamed), "Third")?
+        let _ = s.remove(ME, Ref { id: b.id, version: 2 })?
+        let _ = s.purge(ME, b.id)?
+        assert code_of(try s.undo(ME, second.change)) == "purged"
+        assert s.read(other.id)?.title == "Third"
+        assert broken_invariant(mut s)? == ""
+    }
+}
+
+test "r10 alter replaces one exact piece or refuses" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        let a = add(mut s, "A", "aaa தமிழ் one\r\ntwo one")?
+        assert code_of(try s.alter(ME, at(a), "", "x")) == "match_empty"
+        assert code_of(try s.alter(ME, at(a), "three", "x")) == "match_none"
+        assert code_of(try s.alter(ME, at(a), "one", "x")) == "match_many"
+        // Overlapping places count too.
+        assert code_of(try s.alter(ME, at(a), "aa", "x")) == "match_many"
+        let _ = s.alter(ME, at(a), "தமிழ் one\r\n", "Tamil\n")?
+        assert text_of(mut s, a.id)? == "aaa Tamil\ntwo one"
+    }
+}
+
+const DOC: str = "intro\n\n# Top\n\nt\n\n## Part\n\nold\n```\n# not a heading\n```\n### Sub\ns\n\n## Next\nkeep\n\nSetext\n------\nalso keep\n"
+
+test "r10 a section ends at the next heading of the same or higher level" {
+    assert replace_section(DOC, "Part", "new")? ==
+        "intro\n\n# Top\n\nt\n\n## Part\nnew\n\n## Next\nkeep\n\nSetext\n------\nalso keep\n"
+    assert replace_section(DOC, "next", "n\n")? ==
+        "intro\n\n# Top\n\nt\n\n## Part\n\nold\n```\n# not a heading\n```\n### Sub\ns\n\n## Next\nn\n\nSetext\n------\nalso keep\n"
+    assert replace_section(DOC, "Setext", "z")?.ends_with("Setext\n------\nz\n")
+    assert replace_section("# A\nx\n## B\ny\n# C\nz", "A", "")? == "# A\n# C\nz"
+    assert replace_section("# Last", "Last", "body")? == "# Last\nbody"
+    assert replace_section("## Closed ##\nx\n", "Closed", "y")? == "## Closed ##\ny\n"
+    assert code_of(try replace_section(DOC, "not a heading", "x")) == "section_none"
+    assert code_of(try replace_section("# A\n# a\n", "A", "x")) == "section_many"
+}
+
+test "r10 append adds to the end or to a section without losing anything" {
+    assert append_end("", "x") == "x"
+    assert append_end("a", "b") == "a\nb"
+    assert append_end("a\r\n", "b") == "a\r\nb"
+    assert append_section("# A\none\n\n# B\ntwo\n", "A", "more")? == "# A\none\nmore\n\n# B\ntwo\n"
+    assert append_section("# A\n\n# B\n", "A", "first")? == "# A\nfirst\n\n# B\n"
+    assert append_section("# A", "A", "x")? == "# A\nx"
+    assert append_section("# A\none\n## Sub\ns\n# B\n", "A", "z\n")? == "# A\none\n## Sub\ns\nz\n# B\n"
+}
+
+test "r10 reading a section and writing it back changes nothing" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        let a = add(mut s, "A", DOC)?
+        let part = s.read_section(a.id, "Part")?
+        assert part.version == 1
+        assert code_of(try s.alter_section(ME, at(a), "Part", part.body)) == "nothing_to_change"
+        assert text_of(mut s, a.id)? == DOC
+        let _ = s.append(ME, a.id, .None, "added", .Some("Next"))?
+        assert text_of(mut s, a.id)? == DOC.replace("keep\n\nSetext", "keep\nadded\n\nSetext")
+    }
+}
+
+test "link_add writes under Related and link_remove only removes there" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        let a = add(mut s, "A", "body [[X]]")?
+        let one = s.link_add(ME, a.id, .None, "X")?
+        assert text_of(mut s, a.id)? == "body [[X]]\n\n## Related\n\n- [[X]]\n"
+        assert code_of(try s.link_add(ME, a.id, .None, "x")) == "already_linked"
+        let two = s.link_add(bot(), a.id, .Some(one.version), "Y")?
+        assert text_of(mut s, a.id)? == "body [[X]]\n\n## Related\n\n- [[X]]\n- [[Y]]\n"
+        let three = s.link_remove(ME, at(two), "x")?
+        assert text_of(mut s, a.id)? == "body [[X]]\n\n## Related\n\n- [[Y]]\n"
+        assert code_of(try s.link_remove(ME, at(three), "X")) == "not_related"
+        assert code_of(try s.link_remove(ME, at(three), "Nothing")) == "not_related"
+    }
+}
+
+test "link_remove keeps other words, and link_add refuses to hide a link in code" {
+    assert remove_related("## Related\n- [[A]] because [[B]]\n- [[A|a]]\nend", "A")? ==
+        "## Related\n-  because [[B]]\nend"
+    assert remove_related("## Related\n[[A]] [[A]]", "A")? == "## Related\n "
+    assert code_of(try remove_related("## Related\n- [[A]]\n## Later\n", "A")) == "not_related"
+    assert add_related("## Related\n- [[A]]\n## Later\n", "B")? ==
+        "## Related\n- [[A]]\n## Later\n\n## Related\n\n- [[B]]\n"
+    assert code_of(try add_related("```\nopen fence", "B")) == "link_not_added"
+}
+
+test "reading: list is recent first and paged, and time can be fixed" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Fixed } {
+            let dir = temp_dir()?
+            defer drop_dir(dir)
+            let s = open(dir)?
+            defer close(move s)
+            let a = add(mut s, "A", "")?
+            let b = add(mut s, "B", "")?
+            let c = add(mut s, "C", "")?
+            assert s.read(a.id)?.created == 0
+            let all = s.list(Page {})?
+            assert all[0].id == c.id && all[2].id == a.id
+            let page = s.list(Page { offset: 1, limit: 1 })?
+            assert page.len() == 1 && page[0].id == b.id
+            assert s.list(Page { limit: 0 })?.len() == 1
+            assert s.list(Page { offset: std.u64.MAX, limit: std.u64.MAX })?.is_empty()
+            assert code_of(try s.read(999)) == "not_found"
+        }
+    }
+}

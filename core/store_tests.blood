@@ -1,0 +1,116 @@
+/// The file itself: permissions, WAL with full sync, and the schema version.
+namespace core
+
+fn pragma_text(mut s: Store, sql: str) -> str needs { std.sys.Fs } fails { Error } {
+    let rows = query(mut s.db, sql, [])?
+    col_str(rows, 0, 0)?
+}
+
+fn mode_of(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat(path)?.mode.to_u64() & 511
+}
+
+test "store: WAL with synchronous=FULL, and owner-only files" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open("$dir/state")?
+        defer close(move s)
+        let _ = add(mut s, "A", "a")?
+        assert pragma_text(mut s, "PRAGMA journal_mode")? == "wal"
+        // 2 is FULL.
+        assert scalar(mut s.db, "PRAGMA synchronous", [])? == .Some(2)
+        assert mode_of("$dir/state/arivu.db")? == 384
+        assert mode_of("$dir/state/arivu.db-wal")? == 384
+    }
+}
+
+test "store: a file others can read is refused" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$dir/arivu.db"), .CreateNew, 420)?
+        std.sys.Fs.close(move fd)?
+        let .Err(e) = try open_and_close(dir) else { assert false; return }
+        assert e.code() == "not_private"
+    }
+}
+
+fn open_and_close(dir: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let s = open(dir)?
+    close(move s)
+}
+
+/// Runs one statement on the file outside `open`.
+fn raw(dir: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw("$dir/arivu.db")?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+test "store: a newer schema or a foreign database is refused and left alone" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        open_and_close(dir)?
+        raw(dir, "PRAGMA user_version = 99")?
+        let before = std.sys.Fs.read("$dir/arivu.db")?
+        let .Err(e) = try open_and_close(dir) else { assert false; return }
+        let .NewerSchema { version } = e else { assert false; return }
+        assert version == 99
+        assert std.sys.Fs.read("$dir/arivu.db")? == before
+
+        let other = temp_dir()?
+        defer drop_dir(other)
+        let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$other/arivu.db"), .CreateNew, 384)?
+        std.sys.Fs.close(move fd)?
+        raw(other, "CREATE TABLE memory (x)")?
+        let .Err(e) = try open_and_close(other) else { assert false; return }
+        assert e.code() == "not_arivu"
+    }
+}
+
+test "store: a later migration upgrades the file and keeps its memories" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        {
+            let s = open(dir)?
+            defer close(move s)
+            let _ = add(mut s, "A", "kept")?
+            let steps = migrations()
+            let next: Vec<str> = ["CREATE TABLE later (x INTEGER)"]
+            steps.push(move next)
+            migrate(mut s.db, steps)?
+            assert schema_version(mut s.db)? == 3
+            assert text_of(mut s, 1)? == "kept"
+
+            // A failing step changes nothing.
+            let steps = migrations()
+            let second: Vec<str> = ["CREATE TABLE later (x INTEGER)"]
+            let fourth: Vec<str> = ["CREATE TABLE half (x INTEGER)", "not sql"]
+            steps.push(move second)
+            steps.push(move fourth)
+            assert code_of(try migrate(mut s.db, steps)) == "database"
+            assert schema_version(mut s.db)? == 3
+            assert scalar(mut s.db, "SELECT count(*) FROM sqlite_schema WHERE name = 'half'", [])? == .Some(0)
+        }
+        assert code_of(try open_and_close(dir)) == "newer_schema"
+    }
+}
+
+test "store: a second writer holding the lock gives Busy and changes nothing" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let first = open(dir)?
+        defer close(move first)
+        let second = open(dir)?
+        defer close(move second)
+        second.db.set_busy_timeout(std.time.millis(20))
+        run(mut first.db, "BEGIN IMMEDIATE")?
+        assert code_of(try second.create(ME, "A", "a")) == "busy"
+        run(mut first.db, "ROLLBACK")?
+        assert code_of(try second.create(ME, "A", "a")) == "ok"
+    }
+}

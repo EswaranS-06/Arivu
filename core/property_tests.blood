@@ -1,0 +1,195 @@
+/// Random operation sequences checked against the invariants, and random text
+/// against the Markdown functions.
+namespace core
+
+@derive(Copy)
+struct Dice { state: u64 }
+
+/// A repeatable number below `n` (`n` > 0).
+fn Dice.roll(mut d: Dice, n: u64) -> u64 {
+    d.state = d.state * 48271 % 2147483647
+    d.state % n
+}
+
+const TITLES: [str; 6] = ["A", "a", "B", "Long name", "தமிழ்", "C"]
+
+const PIECES: [str; 30] = [
+    "word ", "தமிழ் ", "é", "👩‍💻", "[[A]]", "[[b|x]]", "[[Long name#h]]", "[[தமிழ்]]", "[[C]]", "`", "``",
+    "```\n", "~~~\n", "\n", "\r\n", "# H\n", "## Related\n", "### H\n", "- ", "> ", "===\n", "---\n", "    ",
+    "\\", "[[", "]]", "|", "#", "\u{a0}", "Related",
+]
+
+fn random_text(mut d: Dice) -> str {
+    let out = ""
+    for _ in 0..d.roll(14) { out.push(PIECES[d.roll(30)]) }
+    out
+}
+
+fn random_title(mut d: Dice) -> str { TITLES[d.roll(6)].clone() }
+
+/// A random memory that is, or is not, in Trash.
+fn pick(mut s: Store, mut d: Dice, trashed: bool) -> Option<Ref> needs { std.sys.Fs } fails { Error } {
+    let condition = if trashed { "IS NOT NULL" } else { "IS NULL" }
+    let rows = query(mut s.db, "SELECT id, version FROM memory WHERE trashed $condition ORDER BY id", [])?
+    if rows.is_empty() { return .None }
+    let r = d.roll(rows.len())
+    .Some(Ref { id: col_int(rows, r, 0)?, version: col_int(rows, r, 1)? })
+}
+
+fn changes_made(mut s: Store) -> i64 needs { std.sys.Fs } fails { Error } {
+    scalar(mut s.db, "SELECT count(*) FROM change", [])? ?? 0
+}
+
+/// One random call. Returns its error code, or "ok" or "skip".
+fn step(mut s: Store, mut d: Dice) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let op = d.roll(13)
+    if op <= 1 { return code_of(try s.create(ME, random_title(mut d), random_text(mut d))) }
+    if op == 2 {
+        let count = changes_made(mut s)?
+        if count == 0 { return "skip" }
+        let back = d.roll(if count < 4 { count.to_u64() } else { 4 }).to_i64()
+        return code_of(try s.undo(bot(), count - back))
+    }
+    if op == 3 {
+        let .Some(gone) = pick(mut s, mut d, true)? else { return "skip" }
+        let title: Option<str> = if d.roll(2) == 0 { .Some(random_title(mut d)) } else { .None }
+        return code_of(try s.restore(ME, gone.id, title))
+    }
+    let .Some(one) = pick(mut s, mut d, false)? else { return "skip" }
+    match op {
+        4 => code_of(try s.update(ME, one, .None, .Some(random_text(mut d))))
+        5 => code_of(try s.alter(bot(), one, PIECES[d.roll(30)], random_text(mut d)))
+        6 => {
+            let section: Option<str> = if d.roll(2) == 0 { .Some("H") } else { .None }
+            code_of(try s.append(ME, one.id, .None, random_text(mut d), section))
+        }
+        7 => code_of(try s.link_add(ME, one.id, .None, random_title(mut d)))
+        8 => code_of(try s.link_remove(ME, one, random_title(mut d)))
+        9 => code_of(try s.rename(ME, one, random_title(mut d)))
+        10 => {
+            let .Some(two) = pick(mut s, mut d, false)? else { return "skip" }
+            code_of(try s.merge(bot(), one, [two], random_title(mut d), random_text(mut d)))
+        }
+        11 => code_of(try s.alter_section(ME, one, "H", random_text(mut d)))
+        _ => code_of(try s.remove(ME, one))
+    }
+}
+
+const EXPECTED: [str; 12] = [
+    "title_taken", "changed_since", "match_none", "match_many", "section_none", "section_many",
+    "already_linked", "link_not_added", "not_related", "bad_merge", "nothing_to_change", "section_broken",
+]
+
+fn expected(code: str) -> bool {
+    for i in 0..12u64 {
+        if EXPECTED[i] == code { return true }
+    }
+    false
+}
+
+test "random operations keep the invariants, and undoing them all restores every text" (seed: u64) {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        let d = Dice { state: seed * 7919 + 12345 }
+        let changes: Vec<i64> = []
+        let states: Vec<Vec<Snap>> = []
+        let stored = everything(mut s)?
+        for turn in 0..140u64 {
+            let code = step(mut s, mut d)?
+            let now = everything(mut s)?
+            if code == "ok" {
+                changes.push(changes_made(mut s)?)
+                states.push(snapshot(mut s)?)
+            } else {
+                assert code == "skip" || expected(code)
+                assert now == stored
+            }
+            stored = now
+            if turn % 7 == 0 { assert broken_invariant(mut s)? == "" }
+        }
+        assert broken_invariant(mut s)? == ""
+        assert changes.len() > 40
+        let empty: Vec<Snap> = []
+        let i = changes.len()
+        while i > 0 {
+            i -= 1
+            assert code_of(try s.undo(ME, changes[i])) == "ok"
+            let now = snapshot(mut s)?
+            if i == 0 {
+                assert same_as_before(now.view_of(), empty.view_of())
+            } else {
+                assert same_as_before(now.view_of(), states[i - 1].view_of())
+            }
+        }
+        assert broken_invariant(mut s)? == ""
+    }
+}
+
+/// `out` is `text` with something put in at one place.
+fn only_added(text: str, out: str) -> bool {
+    if out.len() < text.len() { return false }
+    let head: u64 = 0
+    while head < text.len() && text.byte(head) == out.byte(head) { head += 1 }
+    let tail: u64 = 0
+    while tail < text.len() && text.byte(text.len() - 1 - tail) == out.byte(out.len() - 1 - tail) { tail += 1 }
+    head + tail >= text.len()
+}
+
+fn check_section(text: str, name: str) fails { Error } {
+    let (lo, hi) = find_section(text, name)?
+    assert replace_section(text, name, text[lo..hi])? == text
+    let grown = append_section(text, name, "NEW")?
+    assert grown.len() >= text.len() + 3
+    assert only_added(text, grown)
+}
+
+test "safety: random text never traps, and edits keep what is outside them" (seed: u64) {
+    provide { std.sys.Host } {
+        let d = Dice { state: seed * 104729 + 99 }
+        for _ in 0..1500u64 {
+            let text = random_text(mut d)
+            let more = random_text(mut d)
+            let doc = scan(text)
+            for link in doc.links { assert text[link.start..link.end] == link.written }
+            for heading in doc.headings {
+                let found = try find_section(text, heading.name)
+                if found is .Ok(_) { check_section(text, heading.name)? }
+            }
+            assert append_end(text, more).starts_with(text)
+            assert append_end(text, more).ends_with(more)
+            let added = try add_related(text, "Added")
+            if added is .Ok(out) { assert only_added(text, out) }
+            let _ = try remove_related(text, "A")
+            let _ = try replace_once(text, more, "x")
+            assert rewrite_links(text, ["no such title"], "x") == .Some(text.clone())
+            let moved = rewrite_links(text, ["a"], "Zed")
+            if moved is .Some(once) {
+                assert rewrite_links(once, ["zed"], "Zed") == .Some(once.clone())
+            }
+        }
+    }
+}
+
+test "safety: hostile input finishes quickly" {
+    for piece in ["[", "[[", "`", "```\n", "    ```\n", "> ", "- ", "#", "[[a|", "](", "\\", "==\n"] {
+        let text = ""
+        while text.len() < 262144 { text.push(piece) }
+        let _ = scan(text)
+    }
+    // Backtick runs of many different lengths.
+    let text = ""
+    for n in 1..700u64 {
+        for _ in 0..n { text.push("`") }
+        text.push("x")
+    }
+    assert scan(text).links.is_empty()
+    let text = ""
+    while text.len() < 524288 { text.push("a") }
+    assert code_of(try replace_once(text, text[0..262144], "x")) == "match_many"
+    let text = "## Related\n"
+    while text.len() < 262144 { text.push("[[A]] ") }
+    assert (remove_related(text, "A") ?? "").len() < text.len()
+}

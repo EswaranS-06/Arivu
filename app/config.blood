@@ -1,0 +1,64 @@
+/// Settings read from the environment and checked before the server starts.
+namespace app
+
+const DEFAULT_BIND: str = "127.0.0.1:9010"
+const DEFAULT_STATE: str = "./state"
+
+/// An IPv4 address (host byte order) and a port.
+@derive(Copy, Eq, Show)
+struct Bind { addr: u32, port: u16 }
+
+struct Settings { bind: Bind, bind_text: str, state: str }
+
+/// A setting that cannot be used. `message` tells the owner what to change.
+struct BadSetting { message: str }
+
+fn bad_bind(text: str) -> BadSetting {
+    BadSetting {
+        message: "ARIVU_BIND is \"$text\". Use an IPv4 address and a port from 1 to 65535, such as $DEFAULT_BIND.",
+    }
+}
+
+fn parse_bind(text: str) -> Bind fails { BadSetting } {
+    let parts = text.split(":")
+    if parts.len() != 2 { fail bad_bind(text) }
+    let addr = match http.parse_ip(parts[0]) {
+        .Some(.V4 { addr }) => addr
+        _ => fail bad_bind(text)
+    }
+    let number = std.num.parse_u64(parts[1]) ?? 0
+    if number == 0 || number > 65535 { fail bad_bind(text) }
+    Bind { addr, port: number.to_u16() }
+}
+
+/// Reads `ARIVU_BIND` and `ARIVU_STATE`, and creates the state folder if it is missing.
+fn load_settings() -> Settings needs { std.sys.Env, std.sys.Fs } fails { BadSetting } {
+    let bind_text = std.sys.Env.var("ARIVU_BIND") ?? DEFAULT_BIND.clone()
+    let bind = parse_bind(bind_text)?
+    Settings { bind, bind_text, state: load_state()? }
+}
+
+/// The key commands need only this, so a bad address does not stop them.
+fn load_state() -> str needs { std.sys.Env, std.sys.Fs } fails { BadSetting } {
+    let state = std.sys.Env.var("ARIVU_STATE") ?? DEFAULT_STATE.clone()
+    if state.trim().is_empty() {
+        fail BadSetting { message: "ARIVU_STATE is empty. Give a folder, or unset it to use $DEFAULT_STATE." }
+    }
+    try {
+        if !std.sys.Fs.exists(state)? {
+            let parent = std.path.parent(state) ?? ""
+            if !parent.is_empty() { std.sys.Fs.make_dir_all(parent)? }
+            // 448 is 0700: memories are private to this user.
+            std.sys.Fs.create_dir_mode(state, 448)?
+        }
+        if !(std.sys.Fs.stat(state)?.kind is .Dir) {
+            fail BadSetting { message: "ARIVU_STATE is \"$state\", which is not a folder." }
+        }
+    } catch {
+        std.sys.IoError { .. } => fail BadSetting {
+            message: "ARIVU_STATE is \"$state\", which cannot be used as a folder.",
+        }
+        other => fail other
+    }
+    state
+}

@@ -1,0 +1,55 @@
+/// Reading a tool's arguments. Anything unknown or of the wrong kind is refused
+/// by name, never ignored.
+namespace mcp_tools
+
+/// A refusal. `message` is Arivu's own words, `data` is stored or echoed content
+/// that goes in a separate block, and `code` is safe to log.
+struct Refused { message: str, data: str, code: str }
+
+fn refuse(message: str) -> Refused {
+    Refused { message: message.clone(), data: "", code: "bad_arguments" }
+}
+
+/// Fails if `node` has a field that is not in `allowed`.
+fn only(node: std.json.DocNode, allowed: Vec<str>, what: str) fails { Refused } {
+    let fields = node.fields()
+    while fields.next(node) is .Some(field) {
+        let key = field.key_str()
+        if !allowed.contains(key) {
+            let names = std.text.join(allowed, ", ")
+            fail refuse("Unknown argument \"$key\". $what takes: $names.")
+        }
+    }
+}
+
+/// An explicit `null` counts as not given.
+fn given(node: std.json.DocNode, key: str) -> bool {
+    match node.get(key) {
+        .Some(value) => !value.is_null()
+        .None => false
+    }
+}
+
+fn opt_str(node: std.json.DocNode, key: str) -> Option<str> fails { Refused } {
+    if !given(node, key) { return .None }
+    let .Some(value) = node.get(key) else { return .None }
+    let .Some(text) = value.as_str() else { fail refuse("\"$key\" must be text.") }
+    .Some(text)
+}
+
+fn need_str(node: std.json.DocNode, key: str) -> str fails { Refused } {
+    let .Some(text) = opt_str(node, key)? else { fail refuse("\"$key\" is missing. Give it as text.") }
+    text
+}
+
+fn opt_int(node: std.json.DocNode, key: str) -> Option<i64> fails { Refused } {
+    if !given(node, key) { return .None }
+    let .Some(value) = node.get(key) else { return .None }
+    let .Some(number) = value.as_i64() else { fail refuse("\"$key\" must be a whole number.") }
+    .Some(number)
+}
+
+fn need_int(node: std.json.DocNode, key: str) -> i64 fails { Refused } {
+    let .Some(number) = opt_int(node, key)? else { fail refuse("\"$key\" is missing. Give it as a whole number.") }
+    number
+}

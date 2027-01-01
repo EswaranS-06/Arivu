@@ -1,0 +1,36 @@
+namespace auth
+
+test "a key is the prefix and 32 random bytes in URL-safe text" {
+    provide { std.sys.Host } {
+        let first = new_key()?
+        let second = new_key()?
+        assert first != second
+        for key in [first.clone(), second.clone()] {
+            assert key.len() == KEY_LEN
+            assert key.starts_with("arivu_")
+            for i in 0..key.len() {
+                let b = key.byte(i)
+                assert (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+            }
+        }
+    }
+}
+
+test "the fingerprint is the SHA-256 of the key and not the key" {
+    assert fingerprint("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}
+
+test "only a well formed Bearer header gives a key" {
+    let key = "arivu_"
+    for i in 0..43 { key.push("A") }
+    assert (bearer_key("Bearer $key") ?? "") == key
+    assert (bearer_key("bearer $key") ?? "") == key
+    for bad in ["", "Bearer ", key.clone(), "Basic $key", "Bearer ${key}x", "Bearer  $key", "Bearer xrivu_${key}"] {
+        assert bearer_key(bad).is_none()
+    }
+    // Characters of several bytes must not split and trap.
+    let odd = ""
+    for i in 0..19 { odd.push("த") }
+    assert bearer_key("Bearer$odd").is_none()
+    assert bearer_key("Beare$odd").is_none()
+}

@@ -1,0 +1,96 @@
+/// Thin calls into `bsqlite`: errors become `core.Error`, values are always
+/// bound, and a transaction rolls back unless its COMMIT succeeds.
+namespace core
+
+fn db_error(cause: bsqlite.Error) -> Error {
+    match cause {
+        .Busy => Error.Busy
+        _ => Error.Database { cause }
+    }
+}
+
+fn run(mut db: bsqlite.Database, sql: str) needs { std.sys.Fs } fails { Error } {
+    match (try db.exec(sql)) {
+        .Ok(_) => ()
+        .Err(e) => fail db_error(e)
+    }
+}
+
+fn exec(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> i64 needs { std.sys.Fs } fails { Error } {
+    match (try db.exec_params(sql, params)) {
+        .Ok(n) => n
+        .Err(e) => fail db_error(e)
+    }
+}
+
+fn query(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet
+    needs { std.sys.Fs }
+    fails { Error }
+{
+    match move (try db.returning_params(sql, params)) {
+        .Ok(rows) => rows
+        .Err(e) => fail db_error(e)
+    }
+}
+
+fn int(value: i64) -> bsqlite.OwnedVal { bsqlite.OwnedVal.Int(value) }
+
+fn txt(value: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(value) }
+
+fn opt_int(value: Option<i64>) -> bsqlite.OwnedVal {
+    match value {
+        .Some(n) => bsqlite.OwnedVal.Int(n)
+        .None => bsqlite.OwnedVal.Null
+    }
+}
+
+fn col_opt_int(rows: bsqlite.RowSet, row: u64, column: u64) -> Option<i64> fails { Error } {
+    let .Some(cell) = rows.cell(row, column) else { fail Error.Corrupt }
+    if cell.is_null() { return .None }
+    let .Some(n) = cell.as_i64() else { fail Error.Corrupt }
+    .Some(n)
+}
+
+fn col_int(rows: bsqlite.RowSet, row: u64, column: u64) -> i64 fails { Error } {
+    let .Some(n) = col_opt_int(rows, row, column)? else { fail Error.Corrupt }
+    n
+}
+
+/// The stored bytes, unchanged. Anything that is not UTF-8 text is `Corrupt`.
+fn col_str(rows: bsqlite.RowSet, row: u64, column: u64) -> str fails { Error } {
+    let .Some(cell) = rows.cell(row, column) else { fail Error.Corrupt }
+    let .Some(text) = cell.as_str() else { fail Error.Corrupt }
+    text.clone()
+}
+
+/// The first value of the first row, or `.None` when there is no row.
+fn scalar(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> Option<i64>
+    needs { std.sys.Fs }
+    fails { Error }
+{
+    let rows = query(mut db, sql, params)?
+    if rows.is_empty() { return .None }
+    col_opt_int(rows, 0, 0)?
+}
+
+fn roll_back(mut db: bsqlite.Database) needs { std.sys.Fs } {
+    match (try db.exec("ROLLBACK")) {
+        .Ok(_) | .Err(_) => ()
+    }
+}
+
+/// Runs `body` in one transaction started by `begin`. On any failure nothing changes.
+fn in_transaction<T>(mut db: bsqlite.Database, begin: str, body: |mut bsqlite.Database| -> T from { body } fails E) -> T
+    needs { std.sys.Fs }
+    fails { Error, E }
+{
+    run(mut db, begin)?
+    let done = false
+    defer {
+        if !done && db.is_in_transaction() { roll_back(mut db) }
+    }
+    let value = body(mut db)?
+    run(mut db, "COMMIT")?
+    done = true
+    value
+}

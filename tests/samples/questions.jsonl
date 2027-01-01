@@ -1,0 +1,50 @@
+{"id":"q01","question":"Which shelf in the kitchen cupboard holds oils and vinegar?","answers":["m001"],"kind":"words"}
+{"id":"q02","question":"How many kilometres is the morning walk loop?","answers":["m117"],"kind":"words"}
+{"id":"q03","question":"What is the geyser thermostat set to?","answers":["m016"],"kind":"words"}
+{"id":"q04","question":"How often should the pressure cooker gasket be replaced if I cook every day?","answers":["m007"],"kind":"words"}
+{"id":"q05","question":"Which ingredient makes the sambar sour?","answers":["m096","m097"],"kind":"words"}
+{"id":"q06","question":"How often should the sediment cartridge in the water filter change?","answers":["m009"],"kind":"words"}
+{"id":"q07","question":"In the current sleep routine, when do I get up on weekdays?","answers":["m116"],"kind":"words"}
+{"id":"q08","question":"Which kind of oil goes on the ceiling fan bearing?","answers":["m010"],"kind":"words"}
+{"id":"q09","question":"Which lock part gets graphite powder?","answers":["m011"],"kind":"words"}
+{"id":"q10","question":"How many daily backup copies does the backup script keep?","answers":["m023","m024"],"kind":"words"}
+{"id":"q11","question":"Which cron job runs the SMART short test?","answers":["m029"],"kind":"words"}
+{"id":"q12","question":"Above what memory use on lab-one should I suspect a leak?","answers":["m041"],"kind":"words"}
+{"id":"q13","question":"Where is the paper copy of the backup encryption key kept?","answers":["m046"],"kind":"words"}
+{"id":"q14","question":"Which charging items should I pack for a trip?","answers":["m083","m084"],"kind":"words"}
+{"id":"q15","question":"What is the daily limit for social apps on my phone?","answers":["m127"],"kind":"words"}
+{"id":"q16","question":"How do I avoid losing track of where each container sits in the kitchen?","answers":["m001"],"kind":"meaning"}
+{"id":"q17","question":"Which plants only need a drink about once every ten days?","answers":["m003"],"kind":"meaning"}
+{"id":"q18","question":"What should I do about the drain outside the balcony that blocks each June?","answers":["m002"],"kind":"meaning"}
+{"id":"q19","question":"How do I make sure the weekly chores are not forgotten?","answers":["m004"],"kind":"meaning"}
+{"id":"q20","question":"Why is the router not kept inside a cupboard?","answers":["m005"],"kind":"meaning"}
+{"id":"q21","question":"How do I keep my electricity bill from climbing in the hot months?","answers":["m006"],"kind":"meaning"}
+{"id":"q22","question":"What should I do when the fan starts to hum at higher speed?","answers":["m010"],"kind":"meaning"}
+{"id":"q23","question":"Why does the main door stick when it rains?","answers":["m011"],"kind":"meaning"}
+{"id":"q24","question":"Who keeps a spare copy of the house key in the next flat?","answers":["m012"],"kind":"meaning"}
+{"id":"q25","question":"After a power outage, how can I tell if the milk is still safe?","answers":["m013"],"kind":"meaning"}
+{"id":"q26","question":"When do I cook food for the whole coming week?","answers":["m102"],"kind":"meaning"}
+{"id":"q27","question":"How often should I empty the saucers under my plants to stop mosquitoes?","answers":["m017"],"kind":"meaning"}
+{"id":"q28","question":"How often should I look away from the screen to rest my eyes?","answers":["m120","m127"],"kind":"meaning"}
+{"id":"q29","question":"Before what time in the morning must wet rubbish be put out?","answers":["m015"],"kind":"meaning"}
+{"id":"q30","question":"When a night backup fails, how do I find out?","answers":["m023","m024"],"kind":"meaning"}
+{"id":"q31","question":"Which drink do I avoid after four in the afternoon?","answers":["m121"],"kind":"meaning"}
+{"id":"q32","question":"What does morning sunlight do for my body clock?","answers":["m132"],"kind":"meaning"}
+{"id":"q33","question":"How many weeks before a policy renews do I get my reminder?","answers":["m146"],"kind":"meaning"}
+{"id":"q34","question":"How many months of basic costs should my rainy-day account hold?","answers":["m137"],"kind":"meaning"}
+{"id":"q35","question":"When am I allowed to buy gold jewellery?","answers":["m142"],"kind":"meaning"}
+{"id":"q36","question":"What do I do with a refund that has not arrived after two weeks?","answers":["m150"],"kind":"meaning"}
+{"id":"q37","question":"When is the best time to download maps before a trip?","answers":["m092"],"kind":"meaning"}
+{"id":"q38","question":"What dial setting keeps the fridge near four degrees inside?","answers":["m013"],"kind":"meaning"}
+{"id":"q39","question":"What happened when I tried a network ad blocker at home?","answers":["m033"],"kind":"meaning"}
+{"id":"q40","question":"Which customer details do reviewers not see by default?","answers":["m171"],"kind":"meaning"}
+{"id":"q41","question":"வீட்டு பராமரிப்பு குறிப்புகளில் கதவு பூட்டுக்கு எந்த பொருளை பயன்படுத்த வேண்டும் என்று உள்ளது?","answers":["m020"],"kind":"tamil"}
+{"id":"q42","question":"சளிக்கு மிகவும் உதவும் உணவு எது?","answers":["m101"],"kind":"tamil"}
+{"id":"q43","question":"குக்கரில் பருப்பு வேக எத்தனை விசில் போதும்?","answers":["m115"],"kind":"tamil"}
+{"id":"q44","question":"வாரத்தில் எத்தனை நாட்கள் வலிமை பயிற்சி செய்ய வேண்டும்?","answers":["m130"],"kind":"tamil"}
+{"id":"q45","question":"சம்பளம் வந்ததும் முதலில் எதை எடுத்து வைக்க வேண்டும்?","answers":["m154"],"kind":"tamil"}
+{"id":"q46","question":"In the note 'Project Kestrel overview', which fictional client name is used in the example?","answers":["m171"],"kind":"exact"}
+{"id":"q47","question":"What does the note 'Kestrel deployment freeze' say about fixes during the pilot week?","answers":["m174"],"kind":"exact"}
+{"id":"q48","question":"According to the note 'Sleep schedule', what time do I get up on weekdays?","answers":["m116"],"kind":"exact"}
+{"id":"q49","question":"What does the note 'Geyser timer settings' say the thermostat is set to?","answers":["m016"],"kind":"exact"}
+{"id":"q50","question":"What does the note 'Backup encryption key storage' say about where the paper copy is kept?","answers":["m046"],"kind":"exact"}

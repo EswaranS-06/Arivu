@@ -1,0 +1,152 @@
+# Installing in detail
+
+[Back to the README](../README.md)
+
+The README has the short way. This page explains each part, and covers other systems.
+
+- [What gets installed](#what-gets-installed)
+- [Which systems work](#which-systems-work)
+- [Install, step by step](#install-step-by-step)
+- [Keep it running](#keep-it-running)
+- [Use it from other computers](#use-it-from-other-computers)
+- [Change the port or the folder](#change-the-port-or-the-folder)
+- [Update](#update)
+- [Uninstall](#uninstall)
+
+## What gets installed
+
+| What | Where | Size |
+|---|---|---|
+| Arivu's code and program | The folder you cloned, such as `~/arivu` | A few MB |
+| Your memories | `state/arivu.db` in that folder | Grows with use |
+| The Blood compiler | `~/.local/share/arivu-blood` | About 250 MB |
+| Files that make the next build faster | `~/.cache/blood` | Hundreds of MB. Safe to delete at any time |
+
+Nothing is installed for other users of the computer, except `git`, `curl` and `clang` from your system.
+
+## Which systems work
+
+| System | State |
+|---|---|
+| Debian 13, 64-bit Intel or AMD | Tested with the steps in the README |
+| Other Linux, 64-bit Intel or AMD | Should work if it has `clang` 16 or newer and glibc 2.27 or newer. The processor must be an Intel Haswell (2013), AMD Zen (2017) or newer |
+| Linux on ARM, such as Raspberry Pi 5 | Blood supports it with `clang` 18 or newer. Arivu is not tested there |
+| macOS 15 or newer on Apple Silicon | Blood supports it. Arivu is not tested there |
+| Windows | Not supported by `run.sh`. Run Arivu on a Linux machine and connect to it from Windows |
+
+Check your `clang` version:
+
+```bash
+clang --version
+```
+
+Debian 12 and Ubuntu 22.04 come with version 14, which is too old.
+
+If your system has only a name with a number, such as `clang-19`, point Arivu to it:
+
+```bash
+ln -sf "$(command -v clang-19)" ~/.local/share/arivu-blood/bin/clang
+ln -sf "$(command -v clang++-19)" ~/.local/share/arivu-blood/bin/clang++
+```
+
+On ARM or macOS, use the same steps as in the README, with the file for your system. Take its name from the [Blood 0.0.30 download page](https://github.com/anomalyco/blood/releases/tag/v0.0.30). On macOS, `sha256sum` is called `shasum -a 256`.
+
+## Install, step by step
+
+Follow [Start in 5 steps](../README.md#start-in-5-steps) in the README. This is why each step is there:
+
+1. **`git`, `curl`, `clang`.** `git` gets the code, `curl` downloads files, and `clang` helps to build the program.
+2. **Blood 0.0.30.** Use exactly this version. Blood is young and changes often, so a newer one may not build Arivu. It goes in `~/.local/share/arivu-blood` because `run.sh` looks for it there. It does not disturb another Blood on your computer.
+3. **`./run.sh`.** It builds the program if the code changed, then starts it. Later starts take about a second.
+
+On the first start, Arivu makes a folder named `state` with an empty memory file in it. Only your user can read it.
+
+## Keep it running
+
+`./run.sh` stops when you close its window. To start it in the background instead:
+
+```bash
+cd ~/arivu
+mkdir -p -m 700 state
+nohup ./run.sh >> state/server.log 2>&1 &
+```
+
+See if it is running, and read its last messages:
+
+```bash
+curl http://127.0.0.1:9010/healthz
+tail state/server.log
+```
+
+Stop it:
+
+```bash
+pkill -f '^build/arivu$'
+```
+
+Arivu finishes what it is doing and stops cleanly.
+
+It does **not** start by itself after a reboot yet. Run the `nohup` line again after the computer starts.
+
+## Use it from other computers
+
+Normally only programs on the same computer can reach Arivu. To share it between your own computers, use a private network such as [Tailscale](https://tailscale.com). It gives each of your computers a private address and encrypts what goes between them.
+
+1. Install Tailscale on the computer that runs Arivu, and on the ones that will use it.
+2. On the Arivu computer, stop Arivu and start it on its Tailscale address:
+
+   ```bash
+   ARIVU_BIND="$(tailscale ip -4):9010" ./run.sh
+   ```
+
+3. Arivu prints the address it listens on. Use that address in your AI apps, for example `http://100.64.1.2:9010/mcp`.
+
+After this, `127.0.0.1` no longer works, not even on the Arivu computer. Use the Tailscale address everywhere.
+
+> [!WARNING]
+> Do not use `0.0.0.0`, and do not forward the port in your router. Arivu uses plain `http`, so on an open network others could read your keys and memories.
+
+## Change the port or the folder
+
+Put the setting in front of the command:
+
+```bash
+ARIVU_BIND=127.0.0.1:9020 ARIVU_STATE="$HOME/my-memories" ./run.sh
+```
+
+Use the same `ARIVU_STATE` for the `key` commands. Otherwise they look in the normal folder, and make keys that your server does not know:
+
+```bash
+ARIVU_STATE="$HOME/my-memories" ./run.sh key list
+```
+
+## Update
+
+1. [Make a backup](BACKUP.md).
+2. Stop Arivu.
+3. Get the new code and start again:
+
+   ```bash
+   cd ~/arivu
+   git pull
+   ./run.sh
+   ```
+
+Arivu changes the memory file to the new form by itself if needed. An older Arivu cannot open it after that, so keep the backup.
+
+If the new version needs another Blood version, the README names it. Repeat step 1 of the README.
+
+## Uninstall
+
+1. Stop Arivu, and remove it from your AI apps. For Claude Code: `claude mcp remove --scope user arivu`.
+2. If you want to keep your memories, copy the `state` folder somewhere safe first. **The next command deletes it.**
+
+   ```bash
+   rm -rf ~/arivu ~/.local/share/arivu-blood
+   ```
+
+3. Delete the build files, if you do not use Blood for anything else:
+
+   ```bash
+   rm -rf ~/.cache/blood
+   ```

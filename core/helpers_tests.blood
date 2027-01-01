@@ -1,0 +1,140 @@
+/// Shared by the tests: temporary stores, invariant checks and snapshots.
+namespace core
+
+const ME: Actor = Actor.Owner
+
+fn temp_dir() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let made = std.r#test.TempDir.with_prefix("core")?
+    std.r#test.TempDir.keep(move made)
+}
+
+fn drop_dir(path: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove_tree(path) ?? ()
+}
+
+fn bot() -> Actor { Actor.Connection { id: 7, name: "Claude" } }
+
+fn code_of<T>(result: Result<T, Error>) -> str {
+    match result {
+        .Ok(_) => "ok"
+        .Err(e) => e.code()
+    }
+}
+
+fn at(w: Written) -> Ref { Ref { id: w.id, version: w.version } }
+
+fn text_of(mut s: Store, id: i64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    s.read(id)?.text.clone()
+}
+
+fn add(mut s: Store, title: str, text: str) -> Written needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    s.create(ME, title, text)?
+}
+
+/// Every row of `sql` as one line, so two database states can be compared.
+fn rows_as_text(mut s: Store, sql: str) -> str needs { std.sys.Fs } fails { Error } {
+    let rows = query(mut s.db, sql, [])?
+    let out = ""
+    for r in 0..rows.len() {
+        let column: u64 = 0
+        while rows.cell(r, column) is .Some(cell) {
+            if cell.as_i64() is .Some(n) { out.push("$n") }
+            if cell.as_str() is .Some(t) { out.push("${t.len()}:$t") }
+            out.push("\t")
+            column += 1
+        }
+        out.push("\n")
+    }
+    out
+}
+
+/// Every stored byte of every table.
+fn everything(mut s: Store) -> str needs { std.sys.Fs } fails { Error } {
+    let out = rows_as_text(mut s, "SELECT id, title, fold, text, version, origin, created, updated, trashed, merged_into FROM memory ORDER BY id")?
+    out.push(rows_as_text(mut s, "SELECT memory, number, origin, title, text, trashed, merged_into, change FROM version ORDER BY memory, number")?)
+    out.push(rows_as_text(mut s, "SELECT source, fold, written FROM link ORDER BY source, fold")?)
+    out.push(rows_as_text(mut s, "SELECT id, kind, actor_name, undoes, touched FROM change ORDER BY id")?)
+    out
+}
+
+/// A memory as undo has to bring it back.
+struct Snap { id: i64, title: str, text: str, trashed: bool, merged_into: Option<i64> }
+
+fn snapshot(mut s: Store) -> Vec<Snap> needs { std.sys.Fs } fails { Error } {
+    let rows = query(mut s.db, "SELECT id, title, text, trashed, merged_into FROM memory ORDER BY id", [])?
+    let out: Vec<Snap> = []
+    for r in 0..rows.len() {
+        out.push(Snap {
+            id: col_int(rows, r, 0)?,
+            title: col_str(rows, r, 1)?,
+            text: col_str(rows, r, 2)?,
+            trashed: col_opt_int(rows, r, 3)?.is_some(),
+            merged_into: col_opt_int(rows, r, 4)?,
+        })
+    }
+    out
+}
+
+/// `now` must equal `before`; a memory made since then must be in Trash.
+fn same_as_before(now: [Snap], before: [Snap]) -> bool {
+    if now.len() < before.len() { return false }
+    for i in 0..now.len() {
+        if i >= before.len() {
+            if !now[i].trashed { return false }
+        } else if now[i].id != before[i].id || now[i].title != before[i].title ||
+            now[i].text != before[i].text || now[i].trashed != before[i].trashed ||
+            now[i].merged_into != before[i].merged_into {
+            return false
+        }
+    }
+    true
+}
+
+/// Checks what must hold after every operation, and names what does not.
+fn broken_invariant(mut s: Store) -> str needs { std.sys.Fs } fails { Error } {
+    let memories = query(mut s.db, "SELECT id, version, title, text, trashed, fold FROM memory ORDER BY id", [])?
+    let links: u64 = 0
+    let versions: u64 = 0
+    let live: Vec<str> = []
+    for r in 0..memories.len() {
+        let id = col_int(memories, r, 0)?
+        let version = col_int(memories, r, 1)?
+        let title = col_str(memories, r, 2)?
+        let text = col_str(memories, r, 3)?
+        let trashed = col_opt_int(memories, r, 4)?.is_some()
+        if col_str(memories, r, 5)? != fold_title(title) { return "fold $id" }
+
+        let wanted: Vec<str> = []
+        if !trashed {
+            let fold = fold_title(title)
+            if live.contains(fold) { return "two live memories share the title of $id" }
+            live.push(move fold)
+            for link in scan(text).links {
+                let found = fold_title(link.written)
+                if !wanted.contains(found) { wanted.push(move found) }
+            }
+        }
+        let stored = query(mut s.db, "SELECT fold FROM link WHERE source = ?", [int(id)])?
+        if stored.len() != wanted.len() { return "link count of $id" }
+        for l in 0..stored.len() {
+            if !wanted.contains(col_str(stored, l, 0)?) { return "link of $id" }
+        }
+        links += stored.len()
+
+        let history = query(mut s.db, "SELECT number, title, text, trashed FROM version WHERE memory = ? ORDER BY number", [int(id)])?
+        if history.len().to_i64() != version { return "version count of $id" }
+        for v in 0..history.len() {
+            if col_int(history, v, 0)? != v.to_i64() + 1 { return "version gap in $id" }
+        }
+        let last = history.len() - 1
+        if col_str(history, last, 1)? != title || col_str(history, last, 2)? != text ||
+            col_opt_int(history, last, 3)?.is_some() != trashed {
+            return "newest version of $id differs from the memory"
+        }
+        versions += history.len()
+    }
+    if scalar(mut s.db, "SELECT count(*) FROM link", [])? != .Some(links.to_i64()) { return "stray links" }
+    if scalar(mut s.db, "SELECT count(*) FROM version", [])? != .Some(versions.to_i64()) { return "stray versions" }
+    if rows_as_text(mut s, "PRAGMA integrity_check")? != "2:ok\t\n" { return "integrity_check" }
+    ""
+}

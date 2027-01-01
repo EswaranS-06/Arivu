@@ -1,0 +1,162 @@
+/// Creating and changing memories.
+namespace core
+
+pub fn Store.create(mut s: Store, actor: Actor, title: str, text: str) -> Written
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let stored = clean_title(title)?
+    check_size(text)?
+    check_links(text, "")?
+    s.heal()?
+    in_transaction(mut s.db, "BEGIN IMMEDIATE") { mut db =>
+        let ctx = begin_change(mut db, actor, .Create, .None)?
+        let state = State { title: stored.clone(), text: text.clone(), trashed: .None, merged_into: .None }
+        let id = create_memory(mut db, ctx, state)?
+        set_touched(mut db, ctx, 1)?
+        Written { id, version: 1, change: ctx.change }
+    }?
+}
+
+/// The edit that keeps a live memory live with this title and text.
+fn live_edit(id: i64, title: str, text: str) -> Edit {
+    let state = State { title: title.clone(), text: text.clone(), trashed: .None, merged_into: .None }
+    Edit { id, state, origin: .None }
+}
+
+/// Replaces title, text or both. A new title also repoints links to the old one.
+fn retitle(mut db: bsqlite.Database, actor: Actor, kind: Kind, at: Ref, title: Option<str>, text: Option<str>)
+    -> Written
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { Error }
+{
+    let current = expect_live(mut db, at.id, .Some(at.version))?
+    let new_title = match title {
+        .Some(t) => clean_title(t)?
+        .None => current.state.title.clone()
+    }
+    let new_text = match text {
+        .Some(t) => t.clone()
+        .None => current.state.text.clone()
+    }
+    check_growth(new_text, current.state.text.len())?
+    check_links(new_text, current.state.text)?
+    let old: Vec<str> = []
+    if new_title != current.state.title {
+        old.push(fold_title(current.state.title))
+        new_text = repointed(at.id, current.state.title, new_text, old.view_of(), new_title)?
+    }
+    if new_title == current.state.title && new_text == current.state.text { fail Error.NothingToChange }
+    let edits: Vec<Edit> = [live_edit(at.id, new_title, new_text)]
+    repoint(mut db, old.view_of(), new_title, [at.id], mut edits)?
+    commit(mut db, actor, kind, edits.view_of())?
+}
+
+/// Replaces the whole text, the title, or both.
+pub fn Store.update(mut s: Store, actor: Actor, at: Ref, title: Option<str>, text: Option<str>) -> Written
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    if title.is_none() && text.is_none() { fail Error.NothingToChange }
+    s.heal()?
+    in_transaction(mut s.db, "BEGIN IMMEDIATE") { mut db =>
+        retitle(mut db, actor, .Update, at, title, text)?
+    }?
+}
+
+/// Changes the title and repoints every link to it, as one change.
+pub fn Store.rename(mut s: Store, actor: Actor, at: Ref, title: str) -> Written
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    s.heal()?
+    in_transaction(mut s.db, "BEGIN IMMEDIATE") { mut db =>
+        retitle(mut db, actor, .Rename, at, .Some(title.clone()), .None)?
+    }?
+}
+
+/// How `alter`, `append` and the link calls turn the current text into the new one.
+enum TextChange {
+    Piece { old: str, new: str },
+    SectionBody { heading: str, body: str },
+    Add { added: str },
+    AddToSection { heading: str, added: str },
+    Link { title: str },
+    Unlink { title: str },
+}
+
+fn changed_text(text: str, change: TextChange) -> str fails { Error } {
+    match change {
+        .Piece { old, new } => replace_once(text, old, new)?
+        .SectionBody { heading, body } => replace_section(text, heading, body)?
+        .Add { added } => append_end(text, added)
+        .AddToSection { heading, added } => append_section(text, heading, added)?
+        .Link { title } => add_related(text, title)?
+        .Unlink { title } => remove_related(text, title)?
+    }
+}
+
+fn Store.edit_text(mut s: Store, actor: Actor, kind: Kind, id: i64, version: Option<i64>, change: TextChange)
+    -> Written
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    s.heal()?
+    in_transaction(mut s.db, "BEGIN IMMEDIATE") { mut db =>
+        let current = expect_live(mut db, id, version)?
+        let text = changed_text(current.state.text, change)?
+        if text == current.state.text { fail Error.NothingToChange }
+        check_growth(text, current.state.text.len())?
+        check_links(text, current.state.text)?
+        commit(mut db, actor, kind, [live_edit(id, current.state.title, text)])?
+    }?
+}
+
+/// Replaces `old`, which must occur exactly once.
+pub fn Store.alter(mut s: Store, actor: Actor, at: Ref, old: str, new: str) -> Written
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let change = TextChange.Piece { old: old.clone(), new: new.clone() }
+    s.edit_text(actor, .Alter, at.id, .Some(at.version), change)?
+}
+
+/// Replaces the body of the section under `heading`.
+pub fn Store.alter_section(mut s: Store, actor: Actor, at: Ref, heading: str, body: str) -> Written
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let change = TextChange.SectionBody { heading: heading.clone(), body: body.clone() }
+    s.edit_text(actor, .Alter, at.id, .Some(at.version), change)?
+}
+
+/// Adds to the end of the text, or of one section. `version` may be left out.
+pub fn Store.append(mut s: Store, actor: Actor, id: i64, version: Option<i64>, added: str, section: Option<str> = .None)
+    -> Written
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let change = match section {
+        .Some(heading) => TextChange.AddToSection { heading: heading.clone(), added: added.clone() }
+        .None => TextChange.Add { added: added.clone() }
+    }
+    s.edit_text(actor, .Append, id, version, change)?
+}
+
+/// Adds `[[title]]` under "Related". Only adds text, so `version` may be left out.
+pub fn Store.link_add(mut s: Store, actor: Actor, id: i64, version: Option<i64>, title: str) -> Written
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let change = TextChange.Link { title: clean_title(title)? }
+    s.edit_text(actor, .LinkAdd, id, version, change)?
+}
+
+/// Removes links to `title` from the "Related" section only.
+pub fn Store.link_remove(mut s: Store, actor: Actor, at: Ref, title: str) -> Written
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let change = TextChange.Unlink { title: clean_title(title)? }
+    s.edit_text(actor, .LinkRemove, at.id, .Some(at.version), change)?
+}

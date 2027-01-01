@@ -1,0 +1,33 @@
+/// A key is `arivu_` and 32 random bytes in URL-safe text. Only its SHA-256 is
+/// stored. A fast hash is enough because a 256-bit random key cannot be guessed,
+/// and it uses Blood's built-in SHA-256, so no native library is needed.
+namespace auth
+
+pub const KEY_PREFIX: str = "arivu_"
+/// The prefix and 43 characters for 32 bytes.
+pub const KEY_LEN: u64 = 49
+const KEY_BYTES: u64 = 32
+
+pub fn new_key() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(KEY_BYTES)?
+    let key = KEY_PREFIX.clone()
+    key.push(std.enc.base64_str(raw.view_of(), std.enc.Base64.UrlNoPad))
+    key
+}
+
+/// What is stored and compared: the SHA-256 of the whole key, in hex.
+pub fn fingerprint(key: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(key).view_of())
+    std.enc.hex_str(digest)
+}
+
+/// The key in an `Authorization: Bearer KEY` value, if it has the shape of one.
+pub fn bearer_key(header: str) -> Option<str> {
+    // The second test also makes sure that byte 7 starts a character.
+    if header.len() != KEY_LEN + 7 || !std.text.ascii_lower_str(header).starts_with("bearer ") {
+        return .None
+    }
+    let key = header[7..header.len()].clone()
+    if !key.starts_with(KEY_PREFIX) { return .None }
+    .Some(key)
+}

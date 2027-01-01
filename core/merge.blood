@@ -1,0 +1,75 @@
+/// Joining memories into one.
+namespace core
+
+/// Link titles in the originals that the combined text lacks. Links between the
+/// merged memories do not count: they would now point at the memory itself.
+fn lost_links(originals: [str], combined: str, members: [str]) -> Vec<str> needs { std.sys.Random } fails { Error } {
+    // A keyed map: titles are untrusted.
+    let seen: std.SecureMap<str, bool> = try { std.SecureMap.new()? } catch {
+        std.sys.IoError { kind, .. } => fail Error.Storage { kind }
+    }
+    for i in 0..members.len() { seen.insert(members[i].clone(), true) }
+    for link in scan(combined).links { seen.insert(fold_title(link.written), true) }
+    let lost: Vec<str> = []
+    for i in 0..originals.len() {
+        for link in scan(originals[i]).links {
+            let fold = fold_title(link.written)
+            if seen.contains(fold) { continue }
+            seen.insert(fold, true)
+            lost.push(link.written.clone())
+        }
+    }
+    lost
+}
+
+/// Writes the caller's combined `text` to `target` under `title`, moves `sources`
+/// to Trash, and repoints links to any of them.
+pub fn Store.merge(mut s: Store, actor: Actor, target: Ref, sources: [Ref], title: str, text: str) -> Merged
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let stored = clean_title(title)?
+    if sources.is_empty() { fail Error.BadMerge }
+    let listed: Set<i64> = Set.new()
+    let _ = listed.insert(target.id)
+    for i in 0..sources.len() {
+        if !listed.insert(sources[i].id) { fail Error.BadMerge }
+    }
+    s.heal()?
+    in_transaction(mut s.db, "BEGIN IMMEDIATE") { mut db =>
+        let first = expect_live(mut db, target.id, .Some(target.version))?
+        let members: Vec<i64> = [target.id]
+        let originals: Vec<str> = [first.state.text.clone()]
+        let member_folds: Vec<str> = [fold_title(first.state.title)]
+        // Links to a source always move; links to the target only if renamed.
+        let old: Vec<str> = []
+        if stored != first.state.title { old.push(fold_title(first.state.title)) }
+        let trashed: Vec<Edit> = []
+        let now = std.sys.Clock.wall().ns
+        for i in 0..sources.len() {
+            let source = expect_live(mut db, sources[i].id, .Some(sources[i].version))?
+            members.push(source.id)
+            originals.push(source.state.text.clone())
+            member_folds.push(fold_title(source.state.title))
+            old.push(fold_title(source.state.title))
+            let state = State {
+                title: source.state.title.clone(),
+                text: source.state.text.clone(),
+                trashed: .Some(now),
+                merged_into: .Some(target.id),
+            }
+            trashed.push(Edit { id: source.id, state, origin: .None })
+        }
+        member_folds.push(fold_title(stored))
+        check_growth(text, first.state.text.len())?
+        check_links(text, first.state.text)?
+        let combined = repointed(target.id, first.state.title, text, old.view_of(), stored)?
+        let links_missing = lost_links(originals.view_of(), combined, member_folds.view_of())?
+        // The target comes first: `commit` reports the first edit.
+        let edits: Vec<Edit> = [live_edit(target.id, stored, combined)]
+        Vec.append_move(mut edits, move trashed)
+        repoint(mut db, old.view_of(), stored, members.view_of(), mut edits)?
+        let written = commit(mut db, actor, .Merge, edits.view_of())?
+        Merged { written, links_missing }
+    }?
+}

@@ -1,0 +1,276 @@
+/// `arivu stdio`: for AIs that only start local programs. Each line from stdin
+/// goes to the running server and its answer to stdout. It never opens the
+/// memory file, and writes nothing but protocol messages to stdout.
+namespace app
+
+const DEFAULT_URL: str = "http://127.0.0.1:9010/mcp"
+const READ_BYTES: u64 = 65536
+/// How much of each line is kept to find the id of one that is too long.
+const HEAD_BYTES: u64 = 4096
+const TOO_LONG: str = "the message is longer than 8 MB, so it was not sent and nothing was saved."
+const NO_REPLY: str = "no reply from the Arivu server, though the request was sent. The change may have been saved: check before trying again (memory_undo without arguments lists the latest changes)."
+
+struct Bridge {
+    url: str,
+    key: str,
+    /// Given by the server on `initialize`, and sent back from then on.
+    session: str = "",
+}
+
+@derive(Copy)
+enum Step { Next, Stop }
+
+fn emit(bytes: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line = std.bytes.Bytes.with_capacity(bytes.len() + 1)
+    line.push_bytes(bytes)
+    line.push_byte('\n')
+    std.sys.Stdio.write_out_no_sigpipe(line.view_of())?
+}
+
+fn send_error(id: jsonrpc.Id, error: jsonrpc.RpcError) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_error_into(id, error, mut out)
+    emit(out.view_of())?
+}
+
+/// The id of a JSON-RPC message, when it has one.
+fn id_of(message: [u8]) -> Option<jsonrpc.Id> {
+    let doc = std.json.Doc.parse_bytes(message) catch { std.json.Bad { .. } => return .None }
+    let .Some(node) = doc.root().get("id") else { return .None }
+    if node.as_i64() is .Some(number) { return .Some(jsonrpc.Id.int(number)) }
+    if node.as_str() is .Some(text) { return .Some(jsonrpc.Id.str(move text)) }
+    .None
+}
+
+/// Whether a message asks for no answer.
+fn is_notification(message: [u8]) -> bool {
+    let doc = std.json.Doc.parse_bytes(message) catch { std.json.Bad { .. } => return false }
+    doc.root().get("method").is_some() && doc.root().get("id").is_none()
+}
+
+/// Tells a waiting request that it failed. A notification gets no answer.
+fn answer_error(message: [u8], why: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.eprintln("arivu: $why")
+    if id_of(message) is .Some(id) { send_error(id, jsonrpc.RpcError.internal_error(why.clone()))? }
+}
+
+/// The server's own words for a refusal, if the reply holds them.
+fn server_error(body: [u8]) -> Option<jsonrpc.RpcError> {
+    let doc = std.json.Doc.parse_bytes(body) catch { std.json.Bad { .. } => return .None }
+    let .Some(error) = doc.root().get("error") else { return .None }
+    let .Some(code) = error.get("code") else { return .None }
+    let .Some(message) = error.get("message") else { return .None }
+    let .Some(number) = code.as_i64() else { return .None }
+    let .Some(text) = message.as_str() else { return .None }
+    .Some(jsonrpc.RpcError.new(number.to_i32(), move text))
+}
+
+/// Passes the server's reply on. A refusal made before the request was read
+/// has no id, so its words are sent again under the id that is waiting.
+fn pass_on(message: [u8], status: u16, body: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let is_message = match (try std.json.Doc.parse_bytes(body)) {
+        .Ok(doc) => doc.root().get("jsonrpc").is_some()
+        .Err(_) => false
+    }
+    if is_message && (status == 200 || id_of(body).is_some()) {
+        emit(body)?
+        return
+    }
+    if id_of(message) is .Some(id) {
+        if server_error(body) is .Some(error) {
+            std.sys.Stdio.eprintln("arivu: ${error.message}")
+            send_error(id, error)?
+        } else {
+            answer_error(message, "the Arivu server answered with HTTP status $status.")?
+        }
+    } else if is_message && !is_notification(message) {
+        emit(body)?
+    } else {
+        std.sys.Stdio.eprintln("arivu: the Arivu server answered with HTTP status $status.")
+    }
+}
+
+/// Whether a request failed before any of it could reach the server.
+fn nothing_sent(error: http.ClientError) -> bool {
+    match error {
+        http.ClientError.Request { kind, .. } => match kind {
+            http.RequestError.Connect { .. } | http.RequestError.Dns { .. } | http.RequestError.InvalidUrl { .. } => true
+            http.RequestError.Timeout { phase } => phase is .Connect
+            _ => false
+        }
+        _ => false
+    }
+}
+
+fn request_for(bridge: Bridge, message: [u8]) -> http.ClientRequest fails { http.InvalidHeader } {
+    let body = Vec.with_capacity_u8(message.len())
+    body.push_bytes(message)
+    let request = http.ClientRequest.post(bridge.url)
+        .with_bearer(bridge.key)?
+        .with_header("Content-Type", "application/json")?
+        .with_header("Accept", "application/json, text/event-stream")?
+    if !bridge.session.is_empty() { request = request.with_header("Mcp-Session-Id", bridge.session)? }
+    request.with_bytes_body(move body).with_max_response_bytes(8388608)
+}
+
+/// Sends one message, once. It is never sent again: it may have been saved.
+fn forward(mut bridge: Bridge, message: [u8]) -> Step
+    needs { http.Client, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    let built: Option<http.ClientRequest> = try request_for(bridge, message)
+    let .Some(request) = built else {
+        answer_error(message, "ARIVU_KEY holds a character that cannot be sent. Copy the key again.")?
+        return .Stop
+    }
+    let sent: Result<http.ClientResponse, http.ClientError> = try http.Client.execute(request)
+    let response = match move sent {
+        .Ok(found) => found
+        .Err(error) => {
+            if nothing_sent(error) {
+                answer_error(message, "cannot reach the Arivu server at ${bridge.url}. Is it running?")?
+            } else {
+                answer_error(message, NO_REPLY)?
+            }
+            return .Next
+        }
+    }
+    if response.headers.get("mcp-session-id") is .Some(id) { bridge.session = id.clone() }
+    if response.status == 401 {
+        answer_error(message, "the server refused the key in ARIVU_KEY. It is wrong or turned off.")?
+        return .Stop
+    }
+    if response.status == 202 { return .Next }
+    pass_on(message, response.status, response.body.view_of())?
+    .Next
+}
+
+/// The index of the quote that ends the string opening at `open`, or the length.
+fn string_end(bytes: [u8], open: u64) -> u64 {
+    let at = open + 1
+    while at < bytes.len() {
+        if bytes[at] == '"' { return at }
+        at += if bytes[at] == '\\' { 2 } else { 1 }
+    }
+    bytes.len()
+}
+
+fn skip_space(bytes: [u8], from: u64) -> u64 {
+    let at = from
+    while at < bytes.len() && (bytes[at] == ' ' || bytes[at] == '\t') { at += 1 }
+    at
+}
+
+/// The id written at `at`, if all of it is there.
+fn id_value(bytes: [u8], at: u64) -> Option<jsonrpc.Id> {
+    if at >= bytes.len() { return .None }
+    if bytes[at] == '"' {
+        let end = string_end(bytes, at)
+        if end >= bytes.len() { return .None }
+        let doc = std.json.Doc.parse_bytes(bytes[at..end + 1]) catch { std.json.Bad { .. } => return .None }
+        let .Some(text) = doc.root().as_str() else { return .None }
+        return .Some(jsonrpc.Id.str(move text))
+    }
+    let end = at
+    while end < bytes.len() && bytes[end] != ',' && bytes[end] != '}' && bytes[end] != ' ' { end += 1 }
+    if end >= bytes.len() { return .None }
+    let doc = std.json.Doc.parse_bytes(bytes[at..end]) catch { std.json.Bad { .. } => return .None }
+    let .Some(number) = doc.root().as_i64() else { return .None }
+    .Some(jsonrpc.Id.int(number))
+}
+
+/// The message's own `id`, if it is in the first part of the line. An `id`
+/// deeper down, such as a memory's, is not it.
+fn id_in_head(head: [u8]) -> Option<jsonrpc.Id> {
+    let depth: u64 = 0
+    let at: u64 = 0
+    while at < head.len() {
+        let byte = head[at]
+        if byte == '"' {
+            let end = string_end(head, at)
+            if end >= head.len() { break }
+            let colon = skip_space(head, end + 1)
+            if depth == 1 && colon < head.len() && head[colon] == ':' && head[at + 1..end].eq(b"id") {
+                return id_value(head, skip_space(head, colon + 1))
+            }
+            at = end + 1
+        } else {
+            if byte == '{' || byte == '[' { depth += 1 }
+            if (byte == '}' || byte == ']') && depth > 0 { depth -= 1 }
+            at += 1
+        }
+    }
+    .None
+}
+
+fn keep_head(mut head: std.bytes.Bytes, part: [u8]) {
+    let room = HEAD_BYTES - head.len()
+    head.push_bytes(part[0..std.num.min<u64>(room, part.len())])
+}
+
+/// Runs until stdin ends (true), or the server refuses the key (false).
+fn pump(mut bridge: Bridge) -> bool needs { http.Client, std.sys.Stdio } fails { std.sys.IoError, mcp.Error } {
+    let framer = mcp.LineFramer.new(MAX_BODY)?
+    let line = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.with_capacity(READ_BYTES)
+    let head = std.bytes.Bytes.with_capacity(HEAD_BYTES)
+    loop {
+        chunk.clear()
+        if std.sys.Stdio.read_in_max(mut chunk, READ_BYTES)? == 0 { break }
+        let at: u64 = 0
+        while at < chunk.len() {
+            let step = framer.feed(chunk.view_range(at, chunk.len()), mut line)
+            match step {
+                .Line { consumed } => {
+                    at += consumed
+                    head.clear()
+                    if forward(mut bridge, line.view_of())? is .Stop { return false }
+                }
+                .TooLong { consumed } => {
+                    keep_head(mut head, chunk.view_range(at, at + consumed))
+                    at += consumed
+                    std.sys.Stdio.eprintln("arivu: $TOO_LONG")
+                    let id = id_in_head(head.view_of()) ?? jsonrpc.Id.null()
+                    send_error(id, jsonrpc.RpcError.invalid_request_msg(TOO_LONG.clone()))?
+                    head.clear()
+                }
+                .NeedMore => {
+                    keep_head(mut head, chunk.view_range(at, chunk.len()))
+                    break
+                }
+            }
+        }
+    }
+    true
+}
+
+fn run_stdio() -> u8
+    needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots }
+{
+    let url = std.sys.Env.var("ARIVU_URL") ?? DEFAULT_URL.clone()
+    let given = std.sys.Env.var("ARIVU_KEY") ?? ""
+    let key: str = given.trim().clone()
+    if key.is_empty() {
+        std.sys.Stdio.eprintln("arivu: set ARIVU_KEY to a key made with: arivu key add NAME")
+        return 2
+    }
+    if !url.starts_with("http://") {
+        std.sys.Stdio.eprintln("arivu: ARIVU_URL must start with http:// (https is not supported by stdio yet).")
+        return 2
+    }
+    let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide { tls.Disabled, http.DnsLookup, http.ClientFetch(config) } {
+        try {
+            if pump(mut Bridge { url, key })? { 0u8 } else { 1u8 }
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("arivu: stdin or stdout failed: ${std.text.show(kind)}")
+                1u8
+            }
+            mcp.Error { message, .. } => {
+                std.sys.Stdio.eprintln("arivu: $message")
+                1u8
+            }
+        }
+    }
+}

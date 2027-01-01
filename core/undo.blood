@@ -1,0 +1,58 @@
+/// Reversing a whole change as a new change.
+namespace core
+
+/// The edit that puts one memory back as it was before version `number`.
+fn reversal(mut db: bsqlite.Database, id: i64, number: i64, now: i64) -> Edit needs { std.sys.Fs } fails { Error } {
+    let current = load(mut db, id)?
+    let origin = scalar(mut db, "SELECT origin FROM version WHERE memory = ? AND number = ?", [int(id), int(number)])?
+    if origin != .Some(current.origin) {
+        fail Error.ChangedSince { id, title: current.state.title.clone() }
+    }
+    // Undoing a create moves the memory to Trash.
+    if number == 1 {
+        let state = State {
+            title: current.state.title.clone(),
+            text: current.state.text.clone(),
+            trashed: .Some(now),
+            merged_into: .None,
+        }
+        return Edit { id, state, origin: .None }
+    }
+    let rows = query(
+        mut db,
+        "SELECT origin, title, text, trashed, merged_into FROM version WHERE memory = ? AND number = ?",
+        [int(id), int(number - 1)],
+    )?
+    if rows.is_empty() { fail Error.Corrupt }
+    let state = State {
+        title: col_str(rows, 0, 1)?,
+        text: col_str(rows, 0, 2)?,
+        trashed: col_opt_int(rows, 0, 3)?,
+        merged_into: col_opt_int(rows, 0, 4)?,
+    }
+    Edit { id, state, origin: .Some(col_int(rows, 0, 0)?) }
+}
+
+/// Reverses every memory the change touched, or nothing. An undo can be undone.
+pub fn Store.undo(mut s: Store, actor: Actor, change: i64) -> Undone
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    s.heal()?
+    in_transaction(mut s.db, "BEGIN IMMEDIATE") { mut db =>
+        let found = query(mut db, "SELECT kind, touched FROM change WHERE id = ?", [int(change)])?
+        if found.is_empty() { fail Error.NotFound { id: change } }
+        let kind = kind_of(col_str(found, 0, 0)?)?
+        if kind is .Purge | .EmptyTrash { fail Error.CannotUndo }
+        let rows = query(mut db, "SELECT memory, number FROM version WHERE change = ? ORDER BY memory", [int(change)])?
+        if rows.len().to_i64() != col_int(found, 0, 1)? { fail Error.Purged }
+        let now = std.sys.Clock.wall().ns
+        let edits: Vec<Edit> = []
+        for r in 0..rows.len() {
+            edits.push(reversal(mut db, col_int(rows, r, 0)?, col_int(rows, r, 1)?, now)?)
+        }
+        let ctx = begin_change(mut db, actor, .Undo, .Some(change))?
+        let memories = apply(mut db, ctx, edits.view_of())?
+        Undone { change: ctx.change, memories }
+    }?
+}

@@ -1,0 +1,21 @@
+/// Start-up, settings, command line, the HTTP server and the stdio bridge.
+Package {
+    name: "app"
+    entry: "app.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "auth", caps: [.Random] }
+        Dep { name: "core", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "mcp_tools", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "mcp.http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "jsonrpc", source: .Blood }
+        Dep { name: "ratelimit", source: .Blood }
+    ]
+    test_caps: [.Env]
+    test_deps: [
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+}

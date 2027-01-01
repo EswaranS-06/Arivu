@@ -1,0 +1,7 @@
+/// Text to a 256-number vector (a static word-piece table), and nearest vectors.
+Package {
+    name: "search"
+    src: "."
+    caps: [.Fs]
+    test_caps: [.Env, .Stdio]
+}

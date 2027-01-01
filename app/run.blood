@@ -1,0 +1,58 @@
+/// Opening the store, listening, and stopping cleanly on SIGTERM or Ctrl-C.
+namespace app
+
+fn run_server(listener: std.os.Fd, signals: std.sys.SignalWatcher, hub: view std.sync.Shared<std.sync.Mutex<Hub>>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, http.RouteConflict }
+{
+    provide { App.Arivu(hub) } {
+        let router = http.compile_app()?
+        let (cycle, reactor, transport) = http.SignalCycle.open(listener, signals, serve_options())?
+        defer {
+            cycle.close(mut reactor)
+            reactor.close_sockets(transport)
+        }
+        while !reactor.is_drained() {
+            let now = cycle.begin(mut reactor, mut transport, signals)?
+            reactor.dispatch_service_gated_sockets(transport, router, now)?
+            cycle.end(mut reactor, mut transport, now, .Continue)
+        }
+    }
+}
+
+fn serve(settings: Settings) -> u8
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.sys.Stdio }
+{
+    try {
+        let change = mcp_server(.Change)?
+        let read_only = mcp_server(.ReadOnly)?
+        // Watch the signals before listening, so a stop sent during start-up is not lost.
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer signals.close() ?? ()
+        let listener = http.listen_on(settings.bind.addr, settings.bind.port)?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let opened = try core.open(settings.state)
+        let store = match move opened {
+            .Ok(found) => found
+            .Err(e) => {
+                std.sys.Stdio.eprintln("arivu: cannot open the memory file in ${settings.state}: ${e.code()}")
+                return 1
+            }
+        }
+        let hub = std.sync.Shared.new_mutex(new_hub(move store, move change, move read_only))
+        defer close_hub(move hub)
+        std.sys.Stdio.eprintln("arivu $VERSION listening on http://${settings.bind_text}")
+        run_server(listener, signals, hub)?
+        std.sys.Stdio.eprintln("arivu stopped")
+        0u8
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("arivu: cannot serve on ${settings.bind_text}: ${std.text.show(kind)}")
+            1u8
+        }
+        _ => {
+            std.sys.Stdio.eprintln("arivu: cannot start (state folder ${settings.state})")
+            1u8
+        }
+    }
+}

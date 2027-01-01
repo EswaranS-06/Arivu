@@ -1,0 +1,239 @@
+namespace app
+
+fn refused(text: str) -> bool {
+    try {
+        let _ = parse_bind(text)?
+        false
+    } catch {
+        BadSetting { message } => message.contains("ARIVU_BIND")
+    }
+}
+
+test "the default address is this machine on port 9010" {
+    assert parse_bind(DEFAULT_BIND)? == Bind { addr: 0x7f000001, port: 9010 }
+}
+
+test "another address and port are accepted" {
+    assert parse_bind("100.64.1.2:9011")? == Bind { addr: 0x64400102, port: 9011 }
+    assert parse_bind("0.0.0.0:65535")? == Bind { addr: 0, port: 65535 }
+}
+
+test "a bad address is refused with a message that names the setting" {
+    for text in ["", "9010", "127.0.0.1", "127.0.0.1:", ":9010", "127.0.0.1:0", "127.0.0.1:65536", "127.0.0.1:abc", "localhost:9010", "127.0.0:9010", "[::1]:9010", "1.2.3.4:5:6"] {
+        assert refused(text)
+    }
+}
+
+/// A hub on a new store in a temporary folder.
+fn test_hub(dir: str) -> std.sync.Shared<std.sync.Mutex<Hub>>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { core.Error, mcp.Error, mcp.http.Error }
+{
+    let change = mcp_server(.Change)?
+    let read_only = mcp_server(.ReadOnly)?
+    std.sync.Shared.new_mutex(new_hub(core.open(dir)?, move change, move read_only))
+}
+
+test "the health check answers with the version" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("arivu-app-")?
+        defer { temp.close() ?? () }
+        let hub = test_hub(temp.path())?
+        defer close_hub(move hub)
+        provide { App.Arivu(hub) } {
+        let reply = http.call(.Get, "/healthz")
+        assert reply.status == 200
+        assert reply.content_type == "application/json"
+        match reply.body {
+            .Text(text) => assert text == "{\"ok\":true,\"version\":\"0.1.0\"}"
+            _ => assert false
+        }
+        }
+    }
+}
+
+test "any other path is a short 404" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("arivu-app-")?
+        defer { temp.close() ?? () }
+        let hub = test_hub(temp.path())?
+        defer close_hub(move hub)
+        provide { App.Arivu(hub) } {
+        for path in ["/", "/nothing", "/healthz/more"] {
+            let reply = http.call(.Get, path)
+            assert reply.status == 404
+            match reply.body {
+                .Text(text) => assert text == "Not Found\n"
+                _ => assert false
+            }
+        }
+    }
+}
+}
+
+/// A new hub with one full and one read only connection.
+struct Keys { change: str, read_only: str }
+
+fn add_keys(hub: view std.sync.Shared<std.sync.Mutex<Hub>>) -> Keys
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { core.Error, std.os.Errno }
+{
+    std.sync.Shared.with_mutex(hub) { mut h =>
+        let change = auth.new_key()?
+        let read_only = auth.new_key()?
+        let _ = h.store.connection_add("Writer", auth.fingerprint(change), .Change)?
+        let _ = h.store.connection_add("Reader", auth.fingerprint(read_only), .ReadOnly)?
+        Keys { change, read_only }
+    }
+}
+
+fn mcp_post(key: str, body: str) -> http.TestReq {
+    http.TestReq.post("/mcp")
+        .header("Authorization", "Bearer $key")
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .header("Mcp-Session-Id", "kept-from-before-a-restart")
+        .body_text(body)
+}
+
+fn tool_call(name: str, args: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":$args}}"
+}
+
+fn status_and_text(res: http.TestRes) -> (u16, str) {
+    let text = res.body_text() catch { std.Malformed { .. } => "(reply body is not UTF-8)" }
+    (res.status, text)
+}
+
+fn send(move req: http.TestReq) -> (u16, str) needs { http.App, http.HeadGate } {
+    status_and_text(http.call_gated(req, http.Config {}))
+}
+
+test "a missing, wrong or turned off key gets one identical 401, and a web page gets 403" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("arivu-app-")?
+        defer { temp.close() ?? () }
+        let hub = test_hub(temp.path())?
+        defer close_hub(move hub)
+        let keys = add_keys(hub)?
+        provide { App.Arivu(hub) } {
+            let list = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"
+            let (status, body) = send(mcp_post(keys.change, list))
+            assert status == 200 && body.contains("memory_create")
+            let wrong = auth.new_key()?
+            let (s1, missing) = send(http.TestReq.post("/mcp").body_text(list))
+            let (s2, unknown) = send(mcp_post(wrong, list))
+            let (s3, in_url) = send(http.TestReq.post("/mcp?key=${keys.change}").body_text(list))
+            std.sync.Shared.with_mutex(hub) { mut h => h.store.connection_off(1)? }
+            let (s4, off) = send(mcp_post(keys.change, list))
+            assert s1 == 401 && s2 == 401 && s3 == 401 && s4 == 401
+            assert missing == unknown && unknown == off && off == in_url
+            let (origin, _) = send(mcp_post(keys.read_only, list).header("Origin", "http://localhost"))
+            assert origin == 403
+            let (get, _) = send(http.TestReq.get("/mcp").header("Authorization", "Bearer ${keys.read_only}"))
+            assert get == 405
+            let (anonymous, _) = send(http.TestReq.get("/mcp"))
+            assert anonymous == 401
+            let (nowhere, _) = send(http.TestReq.post("/elsewhere").body_text("x"))
+            assert nowhere == 404
+            let (health, _) = send(http.TestReq.get("/healthz").body_text("x"))
+            assert health == 413
+        }
+    }
+}
+
+test "a session id from before a restart still works, and read only is enforced over HTTP" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("arivu-app-")?
+        defer { temp.close() ?? () }
+        let hub = test_hub(temp.path())?
+        defer close_hub(move hub)
+        let keys = add_keys(hub)?
+        provide { App.Arivu(hub) } {
+            let (status, body) = send(mcp_post(keys.change, tool_call("memory_create", "{\"title\":\"A\",\"text\":\"b\"}")))
+            assert status == 200 && body.contains("Created id 1")
+            let (_, refused) = send(mcp_post(keys.read_only, tool_call("memory_remove", "{\"id\":1,\"version\":1}")))
+            assert refused.contains("read only") && refused.contains("\"isError\":true")
+            let (_, list) = send(mcp_post(keys.read_only, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"))
+            assert list.contains("memory_search") && !list.contains("memory_remove")
+            // Nothing is kept between requests.
+            std.sync.Shared.with_mutex(hub) { mut h =>
+                assert h.change.session_count() == 0 && h.change.stream_count() == 0
+                assert h.read_only.session_count() == 0 && h.read_only.stream_count() == 0
+            }
+        }
+    }
+}
+
+test "a failure to save last used does not fail the call" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("arivu-app-")?
+        defer { temp.close() ?? () }
+        let hub = test_hub(temp.path())?
+        defer close_hub(move hub)
+        let keys = add_keys(hub)?
+        {
+            let db = bsqlite.Database.open_rw("${temp.path()}/arivu.db")?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("CREATE TRIGGER no_used BEFORE UPDATE OF used ON connection BEGIN SELECT RAISE(ABORT, 'no'); END")?
+        }
+        provide { App.Arivu(hub) } {
+            let (status, body) = send(mcp_post(keys.change, tool_call("memory_create", "{\"title\":\"A\",\"text\":\"b\"}")))
+            assert status == 200 && body.contains("Created id 1")
+        }
+        std.sync.Shared.with_mutex(hub) { mut h =>
+            let all = h.store.connections()?
+            assert all[0].used.is_none()
+        }
+    }
+}
+
+test "a connection may make 300 calls a minute and then is told to wait" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("arivu-app-")?
+        defer { temp.close() ?? () }
+        let hub = test_hub(temp.path())?
+        defer close_hub(move hub)
+        std.sync.Shared.with_mutex(hub) { mut h =>
+            let now: u64 = 1000000000000
+            for i in 0..300 { assert over_limit(mut h, 1, now).is_none() }
+            let .Some(wait) = over_limit(mut h, 1, now) else { assert false; return }
+            assert wait >= 1 && wait <= 60
+            // Each connection has its own count.
+            assert over_limit(mut h, 2, now).is_none()
+            assert over_limit(mut h, 1, now + 1000000000).is_none()
+        }
+    }
+}
+
+fn command_refused(args: Vec<str>) -> bool {
+    try {
+        let _ = parse_command(args)?
+        false
+    } catch {
+        BadCommand { .. } => true
+    }
+}
+
+test "the command line takes the documented commands and never a key" {
+    assert parse_command([])? is .Serve
+    assert parse_command(["serve"])? is .Serve
+    assert parse_command(["stdio"])? is .Stdio
+    assert parse_command(["help"])? is .Help
+    assert parse_command(["key", "list"])? is .KeyList
+    let added = parse_command(["key", "add", "--read-only", "Phone"])?
+    let .KeyAdd { name, permission } = added else { assert false; return }
+    assert name == "Phone" && permission == core.Permission.ReadOnly
+    let off = parse_command(["key", "off", "3"])?
+    let .KeyOff { id } = off else { assert false; return }
+    assert id == 3
+    let bad: Vec<str> = ["stdio arivu_key", "stdio --key=x", "key", "key add", "key add a b", "key add a --admin", "key off x", "purge", "serve now"]
+    for i in 0..bad.len() {
+        assert command_refused(bad[i].split(" "))
+    }
+}
+
+test "the key list shows no key or fingerprint" {
+    let c = core.Connection { id: 2, name: "Phone", permission: .ReadOnly, created: 0, used: .None, off: .Some(60000000000) }
+    assert connection_line(c) == "2  Phone  (read only, off since 1970-01-01T00:01:00Z)  made 1970-01-01T00:00:00Z, last used never\n"
+}

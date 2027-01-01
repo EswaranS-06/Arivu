@@ -1,0 +1,307 @@
+/// Sudden-stop writer for `run_crash.py`, which kills it with `kill -9`.
+///
+/// Usage: `crash DB SEED DUMP BUSY_MS`. It continues from an existing file and
+/// writes one protocol line per event straight to stdout:
+///   `B`        a transaction is about to begin
+///   `C n`      COMMIT of number n is about to run
+///   `OK n`     COMMIT of number n returned success (the acknowledgement)
+///   `KS` / `KE` a checkpoint is running / has returned
+/// With DUMP=1 it first prints everything `bsqlite` reads back from the file.
+namespace crash
+
+const CHECKPOINT_EVERY: u64 = 15
+
+fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = line.clone()
+    out.push("\n")
+    std.sys.Stdio.write_out(out)?
+}
+
+/// A repeatable random number below 2147483647.
+fn next_random(state: u64) -> u64 { state * 48271 % 2147483647 }
+
+fn body_length(id: u64, ver: u64) -> u64 {
+    if id % 97 == 0 { return 60000 }
+    2000 + (id * 7919 + ver * 131) % 2000
+}
+
+/// The text of version `ver` of row `id`. `run_crash.py` builds the same text.
+fn make_body(id: u64, ver: u64) -> str {
+    let text = "tok${id}x$ver"
+    let want = body_length(id, ver)
+    let i: u64 = 0
+    while text.len() < want {
+        text.push(" w${(id * 31 + ver * 17 + i) % 1009}")
+        i += 1
+    }
+    text
+}
+
+fn checksum(text: str) -> u64 {
+    let h: u64 = 0
+    for i in 0..text.len() {
+        h = (h * 131 + text.byte(i).to_u64()) % 1000000007
+    }
+    h
+}
+
+fn int(value: u64) -> bsqlite.OwnedVal { bsqlite.OwnedVal.Int(value.to_i64()) }
+
+fn cell_int(rows: bsqlite.RowSet, row: u64, column: u64) -> u64 fails { bsqlite.Error } {
+    let .Some(cell) = rows.cell(row, column) else { fail bsqlite.Error.Mismatch }
+    let .Some(value) = cell.as_i64() else { fail bsqlite.Error.Mismatch }
+    value.to_u64()
+}
+
+fn cell_text(rows: bsqlite.RowSet, row: u64, column: u64) -> str fails { bsqlite.Error } {
+    let .Some(cell) = rows.cell(row, column) else { fail bsqlite.Error.Mismatch }
+    let .Some(value) = cell.as_str() else { fail bsqlite.Error.Mismatch }
+    value.clone()
+}
+
+/// The first cell of the first row as text, for reporting a PRAGMA.
+fn pragma(mut db: bsqlite.Database, sql: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query(sql)?
+    let out = ""
+    for column in 0..3u64 {
+        if rows.cell(0, column) is .Some(cell) {
+            if cell.as_i64() is .Some(number) { out.push("$number ") }
+            if cell.as_str() is .Some(text) { out.push("$text ") }
+        }
+    }
+    out
+}
+
+/// Everything `bsqlite` reads from the file, one line per stored item.
+fn dump(mut db: bsqlite.Database)
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { bsqlite.Error, std.sys.IoError }
+{
+    let check = pragma(mut db, "PRAGMA integrity_check")?
+    say("I $check")?
+    let rows = db.query("SELECT id, ver, sum, body FROM rows ORDER BY id")?
+    for r in 0..rows.len() {
+        let body = cell_text(rows, r, 3)?
+        say("R ${cell_int(rows, r, 0)?} ${cell_int(rows, r, 1)?} ${cell_int(rows, r, 2)?} ${checksum(body)}")?
+    }
+    let old = db.query("SELECT id, ver, sum, body FROM versions ORDER BY id, ver")?
+    for r in 0..old.len() {
+        let body = cell_text(old, r, 3)?
+        say("V ${cell_int(old, r, 0)?} ${cell_int(old, r, 1)?} ${cell_int(old, r, 2)?} ${checksum(body)}")?
+    }
+    let words = db.query("SELECT rowid, body FROM fts ORDER BY rowid")?
+    for r in 0..words.len() {
+        let body = cell_text(words, r, 1)?
+        say("F ${cell_int(words, r, 0)?} ${checksum(body)}")?
+    }
+    let log = db.query("SELECT n, upd, del FROM log ORDER BY n")?
+    for r in 0..log.len() {
+        say("L ${cell_int(log, r, 0)?} ${cell_int(log, r, 1)?} ${cell_int(log, r, 2)?}")?
+    }
+    // Word search for the newest mark of some rows, through bsqlite's FTS5.
+    let picked = db.query("SELECT id, ver FROM rows WHERE id % 37 = 0 ORDER BY id DESC LIMIT 20")?
+    for r in 0..picked.len() {
+        let id = cell_int(picked, r, 0)?
+        let mark = "tok${id}x${cell_int(picked, r, 1)?}"
+        let found = db.query_params("SELECT rowid FROM fts WHERE fts MATCH ?", [bsqlite.OwnedVal.text(mark)])?
+        let ids = ""
+        for f in 0..found.len() { ids.push("${cell_int(found, f, 0)?},") }
+        say("M $id $ids")?
+    }
+    say("DUMPED")?
+}
+
+/// Move the current copy of row `id` into `versions`, and return its version.
+fn keep_old(mut db: bsqlite.Database, id: u64) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("INSERT INTO versions SELECT id, ver, body, sum FROM rows WHERE id = ?", [int(id)])?
+    cell_int(db.query_params("SELECT ver FROM rows WHERE id = ?", [int(id)])?, 0, 0)?
+}
+
+/// An existing row at or after a random point, or 0 when there is none.
+fn pick(mut db: bsqlite.Database, from: u64, avoid: u64) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let found = db.query_params("SELECT id FROM rows WHERE id >= ? AND id <> ? ORDER BY id LIMIT 1", [int(from), int(avoid)])?
+    if found.is_empty() { return 0 }
+    cell_int(found, 0, 0)?
+}
+
+/// One realistic save, inside an open transaction. Returns its number.
+fn save(mut db: bsqlite.Database, random: u64) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let n = cell_int(db.query("SELECT COALESCE(MAX(n), 0) + 1 FROM log")?, 0, 0)?
+    let body = make_body(n, 0)
+    let sum = checksum(body)
+    let _ = db.exec_params("INSERT INTO rows VALUES (?, 0, ?, ?)", [int(n), bsqlite.OwnedVal.text(body), int(sum)])?
+    let _ = db.exec_params("INSERT INTO fts (rowid, body) VALUES (?, ?)", [int(n), bsqlite.OwnedVal.text(body)])?
+
+    // Update one older row, keeping its old copy.
+    let updated = pick(mut db, 1 + random % n, n)?
+    if updated != 0 {
+        let ver = keep_old(mut db, updated)? + 1
+        let text = make_body(updated, ver)
+        let _ = db.exec_params(
+            "UPDATE rows SET ver = ?, body = ?, sum = ? WHERE id = ?",
+            [int(ver), bsqlite.OwnedVal.text(text), int(checksum(text)), int(updated)],
+        )?
+        let _ = db.exec_params("UPDATE fts SET body = ? WHERE rowid = ?", [bsqlite.OwnedVal.text(text), int(updated)])?
+    }
+
+    // Sometimes delete another one, keeping its old copy too.
+    let deleted: u64 = 0
+    if random % 8 == 0 {
+        deleted = pick(mut db, 1 + next_random(random) % n, updated)?
+        if deleted == n { deleted = 0 }
+        if deleted != 0 {
+            let _ = keep_old(mut db, deleted)?
+            let _ = db.exec_params("DELETE FROM rows WHERE id = ?", [int(deleted)])?
+            let _ = db.exec_params("DELETE FROM fts WHERE rowid = ?", [int(deleted)])?
+        }
+    }
+    let _ = db.exec_params("INSERT INTO log VALUES (?, ?, ?)", [int(n), int(updated), int(deleted)])?
+    n
+}
+
+fn set_up(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS rows (id INTEGER PRIMARY KEY, ver INTEGER NOT NULL, body TEXT NOT NULL, sum INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS versions (id INTEGER NOT NULL, ver INTEGER NOT NULL, body TEXT NOT NULL, sum INTEGER NOT NULL, PRIMARY KEY (id, ver))")?
+    let _ = db.exec("CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(body)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS log (n INTEGER PRIMARY KEY, upd INTEGER NOT NULL, del INTEGER NOT NULL)")?
+    let _ = db.exec("COMMIT")?
+}
+
+fn checkpoint_sql(round: u64) -> str {
+    match round % 4 {
+        0 => "PRAGMA wal_checkpoint(PASSIVE)"
+        1 => "PRAGMA wal_checkpoint(FULL)"
+        2 => "PRAGMA wal_checkpoint(RESTART)"
+        _ => "PRAGMA wal_checkpoint(TRUNCATE)"
+    }
+}
+
+/// `true` when the failure is only another writer holding the lock.
+fn busy_only(e: bsqlite.Error) -> bool { e is .Busy }
+
+/// Run one script, waiting out another writer.
+fn retry(mut db: bsqlite.Database, sql: str) needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error, std.sys.IoError } {
+    loop (tries: u64 = 0) {
+        match (try db.exec(sql)) {
+            .Ok(_) => return
+            .Err(e) => {
+                if !busy_only(e) || tries >= 10000 { fail e }
+                say("BUSY $sql")?
+                continue(tries + 1)
+            }
+        }
+    }
+}
+
+fn work(mut db: bsqlite.Database, seed: u64)
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { bsqlite.Error, std.sys.IoError }
+{
+    let random = seed % 2147483646 + 1
+    let done: u64 = 0
+    loop {
+        random = next_random(random)
+        say("B")?
+        let outcome = try {
+            let _ = db.exec("BEGIN IMMEDIATE")?
+            let n = save(mut db, random)?
+            say("C $n")?
+            let _ = db.exec("COMMIT")?
+            n
+        } catch {
+            bsqlite.Error.Io => { say("ERR ${bsqlite.error_text(.Io)}")?; fail bsqlite.Error.Io }
+            std.sys.IoError { kind, path } => fail std.sys.io(kind, path)
+            e => {
+                say("ERR ${bsqlite.error_text(e)}")?
+                if db.is_poisoned() || !busy_only(e) { fail e }
+                0u64
+            }
+        }
+        if outcome == 0 {
+            if db.is_in_transaction() { retry(mut db, "ROLLBACK")? }
+            continue
+        }
+        say("OK $outcome")?
+        done += 1
+        if done % CHECKPOINT_EVERY == 0 {
+            say("KS")?
+            match (try pragma(mut db, checkpoint_sql(done / CHECKPOINT_EVERY))) {
+                .Ok(result) => say("KE $result")?
+                .Err(e) => {
+                    say("KE ERR ${bsqlite.error_text(e)}")?
+                    if db.is_poisoned() || !busy_only(e) { fail e }
+                }
+            }
+        }
+    }
+}
+
+fn run(path: str, seed: u64, want_dump: bool, busy_ms: i64)
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { bsqlite.Error, std.sys.IoError }
+{
+    say("START")?
+    // Another writer may be recovering or checkpointing while this one opens.
+    let db = loop (tries: u64 = 0) {
+        match move (try bsqlite.Database.open_rw(path)) {
+            .Ok(opened) => break opened
+            .Err(e) => {
+                if !busy_only(e) || tries >= 10000 {
+                    say("ERR open: ${bsqlite.error_text(e)}")?
+                    fail e
+                }
+                continue(tries + 1)
+            }
+        }
+    }
+    defer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.millis(busy_ms))
+    say("PRAGMA synchronous before: ${pragma(mut db, "PRAGMA synchronous")?}")?
+    retry(mut db, "PRAGMA journal_mode = WAL")?
+    retry(mut db, "PRAGMA synchronous = FULL")?
+    say("PRAGMA journal_mode: ${pragma(mut db, "PRAGMA journal_mode")?}")?
+    say("PRAGMA synchronous: ${pragma(mut db, "PRAGMA synchronous")?}")?
+    loop (tries: u64 = 0) {
+        match (try set_up(mut db)) {
+            .Ok(_) => break
+            .Err(e) => {
+                if !busy_only(e) || tries >= 10000 { fail e }
+                if db.is_in_transaction() { retry(mut db, "ROLLBACK")? }
+                continue(tries + 1)
+            }
+        }
+    }
+    if want_dump { dump(mut db)? }
+    say("READY")?
+    work(mut db, seed)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 4 {
+            std.sys.Stdio.eprintln("usage: crash DB SEED DUMP BUSY_MS")
+            return 2
+        }
+        try {
+            let seed = std.num.parse_u64(args[1]) ?? 1
+            let busy_ms = std.num.parse_i64(args[3]) ?? 5000
+            run(args[0], seed, args[2] == "1", busy_ms)?
+            0u8
+        } catch {
+            bsqlite.Error.Io => {
+                std.sys.Stdio.eprintln("crash: ${bsqlite.error_text(.Io)}")
+                1u8
+            }
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("crash: ${std.text.show(kind)}")
+                1u8
+            }
+            e => {
+                std.sys.Stdio.eprintln("crash: ${std.text.show(e)}")
+                1u8
+            }
+        }
+    }
+}

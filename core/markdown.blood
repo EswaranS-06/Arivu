@@ -1,0 +1,428 @@
+/// Finds headings and `[[links]]` in Markdown, skipping code spans and fenced
+/// code. Every offset returned is next to an ASCII byte, so slicing at it never
+/// cuts a character.
+///
+/// Known differences from CommonMark: indented (four space) code blocks are not
+/// skipped, and HTML comments are read as text.
+namespace core
+
+/// One link. `open..close` is the whole `[[..]]`; `start..end` is the title.
+struct LinkSpan { written: str, open: u64, start: u64, end: u64, close: u64 }
+
+/// A section starts at `start` and its body at `body`.
+struct Heading { level: u64, name: str, start: u64, body: u64 }
+
+struct Doc { headings: Vec<Heading>, links: Vec<LinkSpan> }
+
+/// A closing line may be indented at most `indent` past the quote markers.
+@derive(Copy)
+struct Fence { mark: u8, len: u64, quotes: u64, indent: u64 }
+
+/// The longest bare fence of each kind found below a line, at one quote depth.
+@derive(Copy)
+struct Closers { quotes: u64, backticks: u64, tildes: u64 }
+
+const ANY_INDENT: u64 = 1048576
+
+/// What the lines above belong to, which decides what `---` means.
+@derive(Copy)
+enum Block { Blank, Paragraph { start: u64, end: u64 }, Other }
+
+const BACKTICK: u8 = 96
+const TILDE: u8 = 126
+
+fn is_blank_byte(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' || c == '\n' }
+
+fn skip_spaces(b: [u8], from: u64, to: u64) -> u64 {
+    let i = from
+    while i < to && (b[i] == ' ' || b[i] == '\t') { i += 1 }
+    i
+}
+
+fn run_end(b: [u8], from: u64, to: u64, mark: u8) -> u64 {
+    let i = from
+    while i < to && b[i] == mark { i += 1 }
+    i
+}
+
+fn all_blank(b: [u8], from: u64, to: u64) -> bool {
+    for i in from..to {
+        if !is_blank_byte(b[i]) { return false }
+    }
+    true
+}
+
+/// Skips up to `most` quote markers (`>`). Returns where the rest starts and how
+/// many there were.
+fn strip_quotes(b: [u8], from: u64, to: u64, most: u64) -> (u64, u64) {
+    let at = from
+    let count: u64 = 0
+    while count < most {
+        let i = at
+        while i < to && i < at + 3 && b[i] == ' ' { i += 1 }
+        if i >= to || b[i] != '>' { break }
+        i += 1
+        if i < to && b[i] == ' ' { i += 1 }
+        at = i
+        count += 1
+    }
+    (at, count)
+}
+
+/// `(indent, mark, run length)` of a line that could open a code fence.
+fn fence_open(b: [u8], from: u64, to: u64) -> Option<(u64, u8, u64)> {
+    let i = skip_spaces(b, from, to)
+    if i >= to { return .None }
+    let mark = b[i]
+    if mark != BACKTICK && mark != TILDE { return .None }
+    let stop = run_end(b, i, to, mark)
+    if stop - i < 3 { return .None }
+    if mark == BACKTICK {
+        for k in stop..to {
+            if b[k] == BACKTICK { return .None }
+        }
+    }
+    .Some((i - from, mark, stop - i))
+}
+
+fn closes(b: [u8], from: u64, to: u64, fence: Fence) -> bool {
+    let i = skip_spaces(b, from, to)
+    if i - from > fence.indent { return false }
+    let stop = run_end(b, i, to, fence.mark)
+    stop - i >= fence.len && all_blank(b, stop, to)
+}
+
+fn line_end(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() && b[i] != '\n' { i += 1 }
+    if i < b.len() { i + 1 } else { i }
+}
+
+/// `(mark, run length)` of a line that is nothing but a fence.
+fn bare_fence(b: [u8], from: u64, to: u64) -> Option<(u8, u64)> {
+    let i = skip_spaces(b, from, to)
+    if i >= to { return .None }
+    let mark = b[i]
+    if mark != BACKTICK && mark != TILDE { return .None }
+    let stop = run_end(b, i, to, mark)
+    if stop - i < 3 || !all_blank(b, stop, to) { return .None }
+    .Some((mark, stop - i))
+}
+
+/// A fence indented by four or more spaces (inside a list) counts only if it is
+/// closed later in the same quote block; otherwise a stray one in indented code
+/// would hide the rest of the text. Returns the starts of the lines that open
+/// such a fence, in order. One pass from the end, so hostile text stays quick.
+fn closed_openers(b: [u8]) -> Vec<u64> {
+    let starts: Vec<u64> = []
+    let at: u64 = 0
+    while at < b.len() {
+        starts.push(at)
+        at = line_end(b, at)
+    }
+    let below: Vec<Closers> = []
+    let found: Vec<u64> = []
+    let i = starts.len()
+    while i > 0 {
+        i -= 1
+        let start = starts[i]
+        let end = line_end(b, start)
+        let (rest, quotes) = strip_quotes(b, start, end, ANY_INDENT)
+        // A line at a lower depth ends every deeper quote block.
+        while !below.is_empty() && below[below.len() - 1].quotes > quotes { below.truncate(below.len() - 1) }
+        let here = !below.is_empty() && below[below.len() - 1].quotes == quotes
+        let item = list_item(b, rest, end)
+        if here && fence_open(b, item ?? rest, end) is .Some((indent, mark, len)) {
+            let top = below[below.len() - 1]
+            let longest = if mark == BACKTICK { top.backticks } else { top.tildes }
+            if indent > 3 && longest >= len { found.push(start) }
+        }
+        if bare_fence(b, rest, end) is .Some((mark, len)) {
+            if !here { below.push(Closers { quotes, backticks: 0, tildes: 0 }) }
+            let last = below.len() - 1
+            let top = below[last]
+            below[last] = Closers {
+                quotes,
+                backticks: if mark == BACKTICK { std.num.max(top.backticks, len) } else { top.backticks },
+                tildes: if mark == TILDE { std.num.max(top.tildes, len) } else { top.tildes },
+            }
+        }
+    }
+    let ordered: Vec<u64> = Vec.with_capacity(found.len())
+    let k = found.len()
+    while k > 0 {
+        k -= 1
+        ordered.push(found[k])
+    }
+    ordered
+}
+
+fn atx_level(b: [u8], from: u64, to: u64) -> Option<(u64, u64)> {
+    let i = skip_spaces(b, from, to)
+    if i - from > 3 { return .None }
+    let stop = run_end(b, i, to, '#')
+    let level = stop - i
+    if level == 0 || level > 6 { return .None }
+    if stop < to && !is_blank_byte(b[stop]) { return .None }
+    .Some((level, stop))
+}
+
+fn heading_name(text: str, from: u64, to: u64) -> str {
+    let raw: view str = trim_space(text[from..to])
+    let end = raw.len()
+    while end > 0 && raw.byte(end - 1) == '#' { end -= 1 }
+    if end == 0 { return "" }
+    if end < raw.len() && (raw.byte(end - 1) == ' ' || raw.byte(end - 1) == '\t') {
+        return trim_space(raw[0..end]).clone()
+    }
+    raw.clone()
+}
+
+fn setext_level(b: [u8], from: u64, to: u64) -> Option<u64> {
+    let i = skip_spaces(b, from, to)
+    if i - from > 3 || i >= to { return .None }
+    let mark = b[i]
+    if mark != '=' && mark != '-' { return .None }
+    let stop = run_end(b, i, to, mark)
+    if !all_blank(b, stop, to) { return .None }
+    .Some(if mark == '=' { 1 } else { 2 })
+}
+
+fn is_rule(b: [u8], from: u64, to: u64) -> bool {
+    let i = skip_spaces(b, from, to)
+    if i >= to { return false }
+    let mark = b[i]
+    if mark != '-' && mark != '*' && mark != '_' { return false }
+    let count: u64 = 0
+    for k in i..to {
+        if b[k] == mark { count += 1 } else if !is_blank_byte(b[k]) { return false }
+    }
+    count >= 3
+}
+
+/// Where the content of a list item starts, if the line is one.
+fn list_item(b: [u8], from: u64, to: u64) -> Option<u64> {
+    let i = skip_spaces(b, from, to)
+    if i >= to { return .None }
+    if b[i] >= '0' && b[i] <= '9' {
+        while i < to && b[i] >= '0' && b[i] <= '9' { i += 1 }
+        if i >= to || (b[i] != '.' && b[i] != ')') { return .None }
+    } else if b[i] != '-' && b[i] != '*' && b[i] != '+' {
+        return .None
+    }
+    i += 1
+    if i >= to || !is_blank_byte(b[i]) { return .None }
+    .Some(skip_spaces(b, i, to))
+}
+
+fn is_punct(c: u8) -> bool {
+    (c >= 33 && c <= 47) || (c >= 58 && c <= 64) || (c >= 91 && c <= 96) || (c >= 123 && c <= 126)
+}
+
+/// A link starting at `open`, where `b[open..open + 2]` is `[[`.
+fn link_at(text: str, b: [u8], open: u64, to: u64) -> Option<LinkSpan> {
+    let from = open + 2
+    let i = from
+    let cut: Option<u64> = .None
+    while i < to && b[i] != ']' && b[i] != '[' && b[i] != '\n' {
+        if cut.is_none() && (b[i] == '|' || b[i] == '#') { cut = .Some(i) }
+        i += 1
+    }
+    if i + 1 >= to || b[i] != ']' || b[i + 1] != ']' { return .None }
+    let stop = cut ?? i
+    // A table cell writes the label separator as `\|`.
+    if stop < i && b[stop] == '|' && stop > from && b[stop - 1] == '\\' { stop -= 1 }
+    let raw: view str = text[from..stop]
+    let title: str = trim_space(raw).clone()
+    if title.is_empty() { return .None }
+    let cleaned = try clean_title(title)
+    let .Ok(written) = cleaned else { return .None }
+    let start = from + (raw.find(title) ?? 0)
+    .Some(LinkSpan { written, open, start, end: start + title.len(), close: i + 2 })
+}
+
+/// Reads one block of running text for links and code spans.
+fn scan_inline(text: str, b: [u8], from: u64, to: u64, mut links: Vec<LinkSpan>) {
+    // Where each backtick run starts, by its length.
+    let runs: Map<u64, Vec<u64>> = Map.new()
+    let i = from
+    while i < to {
+        if b[i] != BACKTICK {
+            i += 1
+            continue
+        }
+        let stop = run_end(b, i, to, BACKTICK)
+        let len = stop - i
+        let found = runs.remove(len) ?? []
+        found.push(i)
+        runs.insert(len, move found)
+        i = stop
+    }
+    let passed: Map<u64, u64> = Map.new()
+    let i = from
+    while i < to {
+        let c = b[i]
+        if c == '\\' && i + 1 < to && is_punct(b[i + 1]) {
+            i += 2
+        } else if c == BACKTICK {
+            let stop = run_end(b, i, to, BACKTICK)
+            let len = stop - i
+            let skip = passed.get(len) ?? 0
+            let closer: Option<u64> = .None
+            if runs.get_view(len) is .Some(found) {
+                while skip < found.len() && found[skip] < stop { skip += 1 }
+                if skip < found.len() { closer = .Some(found[skip]) }
+            }
+            passed.insert(len, skip)
+            i = match closer {
+                .Some(at) => at + len
+                .None => stop
+            }
+        } else if c == '[' && i + 1 < to && b[i + 1] == '[' {
+            if link_at(text, b, i, to) is .Some(link) {
+                i = link.close
+                links.push(move link)
+            } else {
+                i += 1
+            }
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// Reads the block collected so far, if any.
+fn flush(text: str, b: [u8], mut open: Option<u64>, to: u64, mut links: Vec<LinkSpan>) {
+    if open is .Some(from) { scan_inline(text, b, from, to, mut links) }
+    open = .None
+}
+
+fn scan(text: str) -> Doc {
+    let bytes = std.bytes.of_str(text)
+    let b = bytes.view_of()
+    let doc = Doc { headings: [], links: [] }
+    // Worked out only if some fence is indented by four or more.
+    let deep: Option<Vec<u64>> = .None
+    let next: u64 = 0
+    let fence: Option<Fence> = .None
+    let above: Block = .Blank
+    let open: Option<u64> = .None
+    let depth: u64 = 0
+    let at: u64 = 0
+    while at < b.len() {
+        let start = at
+        let end = line_end(b, start)
+        at = end
+        if fence is .Some(inside) {
+            let (rest, quotes) = strip_quotes(b, start, end, inside.quotes)
+            if quotes == inside.quotes {
+                if closes(b, rest, end, inside) { fence = .None }
+                continue
+            }
+            fence = .None
+        }
+        let (rest, quotes) = strip_quotes(b, start, end, ANY_INDENT)
+        if quotes > depth {
+            flush(text, b, mut open, start, mut doc.links)
+            above = .Other
+        }
+        depth = quotes
+        let item = list_item(b, rest, end)
+        if fence_open(b, item ?? rest, end) is .Some((indent, mark, len)) {
+            let opens = if indent <= 3 {
+                true
+            } else {
+                if deep.is_none() { deep = .Some(closed_openers(b)) }
+                let closed = false
+                if deep is .Some(lines) {
+                    while next < lines.len() && lines[next] < start { next += 1 }
+                    closed = next < lines.len() && lines[next] == start
+                }
+                closed
+            }
+            if opens {
+                // Inside a list item the closer may line up with the item's text.
+                let most = if indent <= 3 { (item ?? rest) - rest + 3 } else { ANY_INDENT }
+                flush(text, b, mut open, start, mut doc.links)
+                fence = .Some(Fence { mark, len, quotes, indent: most })
+                above = .Blank
+                continue
+            }
+        }
+        if all_blank(b, rest, end) {
+            flush(text, b, mut open, start, mut doc.links)
+            above = .Blank
+            continue
+        }
+        if quotes == 0 {
+            if atx_level(b, rest, end) is .Some((level, from)) {
+                flush(text, b, mut open, start, mut doc.links)
+                let name = heading_name(text, from, end)
+                doc.headings.push(Heading { level, name, start, body: end })
+                scan_inline(text, b, start, end, mut doc.links)
+                above = .Blank
+                continue
+            }
+            if above is .Paragraph { start: head, end: head_end } {
+                if setext_level(b, rest, end) is .Some(level) {
+                    flush(text, b, mut open, start, mut doc.links)
+                    let name = trim_space(text[head..head_end]).clone()
+                    doc.headings.push(Heading { level, name, start: head, body: end })
+                    above = .Blank
+                    continue
+                }
+            }
+        }
+        if is_rule(b, rest, end) {
+            flush(text, b, mut open, start, mut doc.links)
+            above = .Blank
+            continue
+        }
+        if item is .Some(_) {
+            flush(text, b, mut open, start, mut doc.links)
+            above = .Other
+        } else {
+            let first = skip_spaces(b, rest, end)
+            above = match above {
+                .Blank => {
+                    if quotes > 0 || first - rest > 3 || b[first] == '|' {
+                        Block.Other
+                    } else {
+                        Block.Paragraph { start, end }
+                    }
+                }
+                .Paragraph { start: head, .. } => Block.Paragraph { start: head, end }
+                .Other => Block.Other
+            }
+        }
+        if open.is_none() { open = .Some(start) }
+    }
+    flush(text, b, mut open, b.len(), mut doc.links)
+    doc
+}
+
+/// A title a text links to: its folded form, and the spelling and place of the
+/// first link to it.
+struct Target { fold: str, written: str, at: u64 }
+
+/// Each different title `text` links to, once, in the order they first appear.
+/// Sorting, not hashing: titles are untrusted.
+fn link_targets_in(text: str) -> Vec<Target> {
+    let all: Vec<Target> = []
+    for link in scan(text).links {
+        all.push(Target { fold: fold_title(link.written), written: link.written.clone(), at: link.open })
+    }
+    all.sort_by { a, b =>
+        match a.fold.cmp(b.fold) {
+            .Equal => a.at.cmp(b.at)
+            other => other
+        }
+    }
+    let first: Vec<Target> = []
+    for one in move all {
+        if !first.is_empty() && first[first.len() - 1].fold == one.fold { continue }
+        first.push(move one)
+    }
+    first.sort_by { a, b => a.at.cmp(b.at) }
+    first
+}

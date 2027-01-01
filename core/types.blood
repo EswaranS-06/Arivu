@@ -1,0 +1,216 @@
+/// The values callers pass in and get back, and every way a call can fail.
+///
+/// `Error` and the structs holding memory text deliberately have no `Show`, so a
+/// title or text cannot reach a log by accident. Log `Error.code()` instead.
+namespace core
+
+pub const MAX_TITLE_CHARS: u64 = 200
+pub const MAX_TEXT_BYTES: u64 = 1048576
+pub const MAX_PAGE: u64 = 200
+/// The most different titles one memory may link to.
+pub const MAX_LINKS: u64 = 1000
+/// How far past `MAX_TEXT_BYTES` a rename or merge may push a linking memory.
+pub const REWRITE_SLACK: u64 = 65536
+
+/// Who makes a change. A connection's name is stored as it was at that time.
+pub enum Actor {
+    Owner,
+    Connection { id: i64, name: str },
+}
+
+@derive(Copy)
+pub enum Kind {
+    Create,
+    Update,
+    Alter,
+    Append,
+    Rename,
+    LinkAdd,
+    LinkRemove,
+    Merge,
+    Remove,
+    Restore,
+    Purge,
+    EmptyTrash,
+    Undo,
+}
+
+pub enum Error {
+    /// No memory, version or change with this number.
+    NotFound { id: i64 },
+    InTrash { id: i64 },
+    NotInTrash { id: i64 },
+    /// The caller read an older version. Carries the current one.
+    Conflict { id: i64, version: i64, title: str, text: str },
+    /// Undo refused: this memory changed after the change being undone.
+    ChangedSince { id: i64, title: str },
+    TitleEmpty,
+    TitleTooLong,
+    /// A line break, control character, or one of `[ ] | #`.
+    TitleBadChar,
+    /// A live memory (`id`) already has this title.
+    TitleTaken { id: i64, title: str },
+    TextTooLarge { bytes: u64 },
+    /// The text would link to `count` different titles, over `MAX_LINKS`.
+    TooManyLinks { count: u64 },
+    /// A rename or merge would grow memory `id`, which links here, too far.
+    LinkerTooLarge { id: i64, title: str },
+    /// Rewriting the links of memory `id` would not give the intended links.
+    RewriteFailed { id: i64, title: str },
+    /// The new text would swallow or cut short a section.
+    SectionBroken,
+    NothingToChange,
+    /// `alter`: the piece to replace is empty, absent, or there more than once.
+    MatchEmpty,
+    MatchNone,
+    MatchMany,
+    SectionNone,
+    SectionMany { count: u64 },
+    AlreadyLinked,
+    /// The new link would land inside code, so it would not be a link.
+    LinkNotAdded,
+    /// No such link in the "Related" section at the end of the text.
+    NotRelated,
+    /// No sources, a repeated source, or the target listed as a source.
+    BadMerge,
+    OwnerOnly,
+    /// A connection name must be 1 to 60 visible characters.
+    BadName,
+    /// An active connection already has this name.
+    NameTaken,
+    /// Purging cannot be undone.
+    CannotUndo,
+    /// A memory touched by this change has been deleted for good.
+    Purged,
+    NewerSchema { version: i64 },
+    NotArivu,
+    /// The database file can be read or written by other users.
+    NotPrivate,
+    Busy,
+    Corrupt,
+    Database { cause: bsqlite.Error },
+    Storage { kind: std.sys.IoKind },
+}
+
+/// A short name without any memory content, safe to log.
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .NotFound { .. } => "not_found"
+        .InTrash { .. } => "in_trash"
+        .NotInTrash { .. } => "not_in_trash"
+        .Conflict { .. } => "conflict"
+        .ChangedSince { .. } => "changed_since"
+        .TitleEmpty => "title_empty"
+        .TitleTooLong => "title_too_long"
+        .TitleBadChar => "title_bad_char"
+        .TitleTaken { .. } => "title_taken"
+        .TextTooLarge { .. } => "text_too_large"
+        .TooManyLinks { .. } => "too_many_links"
+        .LinkerTooLarge { .. } => "linker_too_large"
+        .RewriteFailed { .. } => "rewrite_failed"
+        .SectionBroken => "section_broken"
+        .NothingToChange => "nothing_to_change"
+        .MatchEmpty => "match_empty"
+        .MatchNone => "match_none"
+        .MatchMany => "match_many"
+        .SectionNone => "section_none"
+        .SectionMany { .. } => "section_many"
+        .AlreadyLinked => "already_linked"
+        .LinkNotAdded => "link_not_added"
+        .NotRelated => "not_related"
+        .BadMerge => "bad_merge"
+        .OwnerOnly => "owner_only"
+        .BadName => "bad_name"
+        .NameTaken => "name_taken"
+        .CannotUndo => "cannot_undo"
+        .Purged => "purged"
+        .NewerSchema { .. } => "newer_schema"
+        .NotArivu => "not_arivu"
+        .NotPrivate => "not_private"
+        .Busy => "busy"
+        .Corrupt => "corrupt"
+        .Database { .. } => "database"
+        .Storage { .. } => "storage"
+    }
+}
+
+/// A memory at a version the caller read.
+@derive(Copy)
+pub struct Ref { pub id: i64, pub version: i64 }
+
+/// The result of a change to one memory. `change` is what `undo` takes.
+@derive(Copy)
+pub struct Written { pub id: i64, pub version: i64, pub change: i64 }
+
+/// `links_missing` lists link titles the originals had and the combined text lacks.
+pub struct Merged { pub written: Written, pub links_missing: Vec<str> }
+
+pub struct Undone { pub change: i64, pub memories: Vec<Ref> }
+
+/// `change` is 0 only when the Trash was already empty.
+@derive(Copy)
+pub struct Emptied { pub count: u64, pub change: i64 }
+
+@derive(Copy)
+pub struct Page { pub offset: u64 = 0, pub limit: u64 = 50 }
+
+pub struct Memory {
+    pub id: i64,
+    pub title: str,
+    pub text: str,
+    pub version: i64,
+    pub created: i64,
+    pub updated: i64,
+    pub trashed: Option<i64>,
+    pub merged_into: Option<i64>,
+}
+
+pub struct Entry {
+    pub id: i64,
+    pub title: str,
+    pub version: i64,
+    pub updated: i64,
+    pub trashed: Option<i64>,
+}
+
+pub struct Section { pub body: str, pub version: i64 }
+
+pub struct LinkTo { pub id: i64, pub title: str }
+
+/// `out` and `incoming` are memories; `not_written` are titles no memory has yet.
+/// Each list is one page of its links; the `_total` beside it counts them all.
+pub struct Links {
+    pub out: Vec<LinkTo>,
+    pub incoming: Vec<LinkTo>,
+    pub not_written: Vec<str>,
+    pub out_total: u64,
+    pub incoming_total: u64,
+    pub not_written_total: u64,
+}
+
+pub struct VersionInfo {
+    pub number: i64,
+    pub title: str,
+    pub trashed: bool,
+    pub actor: Actor,
+    pub time: i64,
+    pub change: i64,
+}
+
+pub struct Version {
+    pub info: VersionInfo,
+    pub text: str,
+    pub merged_into: Option<i64>,
+}
+
+/// One memory a change touched: the version it produced and its title then.
+pub struct Touched { pub id: i64, pub version: i64, pub title: str }
+
+pub struct ChangeInfo {
+    pub id: i64,
+    pub kind: Kind,
+    pub actor: Actor,
+    pub time: i64,
+    pub undoes: Option<i64>,
+    pub memories: Vec<Touched>,
+}

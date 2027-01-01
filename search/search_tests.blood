@@ -1,0 +1,221 @@
+namespace search
+
+// A tiny model in the real file format, so these checks need no download.
+// Tokens: 0 [UNK], 1 hello, 2 ##ing, 3 ".", 4 [SEP]. Token n points along axis n.
+
+const GOLDEN: str = "tests/model/golden.jsonl"
+const MODEL: str = "state/model/arivu-embed-v1.bin"
+
+fn put(mut out: Vec<u8>, values: [u32]) {
+    for i in 0..values.len() { out.push_u32_le(values[i]) }
+}
+
+fn tiny(version: u32) -> Vec<u8> {
+    let tokens = ["[UNK]", "hello", "##ing", ".", "[SEP]"]
+    let n_slots: u64 = 16
+    let vocab: Vec<u8> = []
+    let offsets: Vec<u32> = [0]
+    let slots: Vec<u32> = Vec.filled(n_slots, 0u32)
+    for i in 0..5u64 {
+        let token = std.bytes.of_str(tokens[i])
+        vocab.push_bytes(token)
+        offsets.push(vocab.len().to_u32())
+        let at = std.hash.fnv1a32(token).to_u64() & (n_slots - 1)
+        while slots[at] != 0 { at = (at + 1) & (n_slots - 1) }
+        slots[at] = i.to_u32() + 1
+    }
+    let body: Vec<u8> = []
+    // One special token, [SEP], held at the start of the pool.
+    put(mut body, [4, 0, 5])
+    // 'H' becomes 'h'; tab is removed.
+    put(mut body, ['\t', '\t', 0, 0, 0, 'H', 'H', 1, 32, 0])
+    put(mut body, [' ', ' ', 1, '.', '.', 2])
+    body.push_bytes(std.bytes.of_str("[SEP]"))
+    put(mut body, offsets.view_of())
+    body.push_bytes(vocab)
+    put(mut body, slots.view_of())
+    for _ in 0..5 { body.push_u32_le(1.0f32.to_bits()) }
+    for token in 0..5u64 {
+        for k in 0..DIM { body.push(if k == token { 127u8 } else { 0u8 }) }
+    }
+
+    let out: Vec<u8> = []
+    out.push_bytes(std.bytes.of_str("ARIVUEMB"))
+    // version, dim, tokens, unk, word chars, max tokens, max chars,
+    // added, norm, class, pool, vocab, slots
+    put(mut out, [version, 256, 5, 0, 10, 4, 40, 1, 2, 2, 5, vocab.len().to_u32(), n_slots.to_u32()])
+    let sha: Vec<u8> = Vec.filled(32u64, 0u8)
+    let crc = std.hash.crc32_from(std.hash.crc32_from(std.hash.crc32(out), sha), body)
+    out.push_u32_le(crc)
+    out.push_bytes(sha)
+    out.push_bytes(body)
+    out
+}
+
+fn problem(move data: Vec<u8>) -> str {
+    try {
+        let _ = from_bytes(move data)?
+        "loaded"
+    } catch {
+        ModelError.NotAModel => "not a model"
+        ModelError.WrongVersion { .. } => "version"
+        ModelError.WrongSize { .. } => "size"
+        ModelError.Damaged { .. } => "damaged"
+        ModelError.Unreadable => "unreadable"
+    }
+}
+
+test "a damaged, short or other file is refused, not a crash" {
+    assert problem(tiny(1)) == "loaded"
+    assert problem([]) == "not a model"
+    assert problem(std.bytes.of_str("this is some other file, long enough to have a header.............................................")) == "not a model"
+    assert problem(std.bytes.of_str("ARIVUEMB")) == "size"
+    assert problem(tiny(2)) == "version"
+
+    let short = tiny(1)
+    short.truncate(short.len() - 1)
+    assert problem(move short) == "size"
+
+    let long = tiny(1)
+    long.push(0)
+    assert problem(move long) == "size"
+
+    // Any one changed byte after the magic is noticed.
+    let size = tiny(1).len()
+    for at in 8..size {
+        let bad = tiny(1)
+        bad[at] = bad[at] ^ 0x41
+        let found = problem(move bad)
+        assert found != "loaded"
+    }
+}
+
+test "a missing file is an error" {
+    provide { std.sys.Host } {
+        let found = try {
+            let _ = load("state/model/no-such-file")?
+            false
+        } catch {
+            ModelError.Unreadable => true
+            ModelError.NotAModel => false
+            ModelError.WrongVersion { .. } => false
+            ModelError.WrongSize { .. } => false
+            ModelError.Damaged { .. } => false
+        }
+        assert found
+    }
+}
+
+test "words, pieces, special tokens and limits" {
+    let m = from_bytes(tiny(1))?
+    assert m.token_ids("Hello helloing.") == [1, 1, 2, 3]
+    assert m.token_ids("hel\tlo") == [1]
+    assert m.token_ids("[SEP]hello [UNK]") == [4, 1]
+    // One unmatched piece makes the whole word unknown.
+    assert m.token_ids("helloingx hello") == [1]
+    // A word over 10 characters is unknown.
+    assert m.token_ids("helloinging hello") == [1]
+    // Only 4 ids are kept, and only 40 characters are read.
+    assert m.token_ids("hello hello hello hello hello") == [1, 1, 1, 1]
+    assert m.token_ids("                                        hello") == []
+    // An unknown word takes one of the 4 places before it is dropped.
+    assert m.token_ids("zzz hello hello hello hello") == [1, 1, 1]
+}
+
+test "text with no known word has no vector" {
+    let m = from_bytes(tiny(1))?
+    for text in ["", "  ", "zzz", "[UNK]", "😀", "\u{301}"] {
+        assert m.embed(text).is_none()
+    }
+    let v = m.embed("hello.") ?? []
+    assert v.len() == DIM
+    let squares: f32 = 0.0
+    for i in 0..v.len() { squares = squares + v[i] * v[i] }
+    assert squares > 0.999 && squares < 1.001
+}
+
+fn axis(at: u64, other: f32) -> Vec<f32> {
+    let v: Vec<f32> = Vec.filled(DIM, 0.0f32)
+    v[at] = 1.0
+    v[(at + 1) % DIM] = other
+    v
+}
+
+test "closeness and the nearest of a flat list" {
+    assert cosine(axis(0, 0.0), axis(0, 0.0)) > 0.999
+    assert cosine(axis(0, 0.0), axis(9, 0.0)) == 0.0
+    assert cosine(Vec.filled(DIM, 0.0f32), axis(0, 0.0)) == 0.0
+
+    let floats: Vec<f32> = []
+    let bytes: Vec<i8> = []
+    let rows: Vec<Vec<f32>> = [axis(5, 0.0), axis(0, 1.0), axis(0, 0.0), Vec.filled(DIM, 0.0f32), axis(0, 0.0)]
+    for i in 0..rows.len() {
+        let small = quantize(rows[i])
+        for k in 0..DIM {
+            floats.push(rows[i][k])
+            bytes.push(small[k])
+        }
+    }
+    let query = axis(0, 0.0)
+    // Equal scores keep list order.
+    for hits in [top_k_f32(query, floats, 3), top_k_i8(quantize(query), bytes, 3)] {
+        assert hits.len() == 3
+        assert hits[0].index == 2 && hits[1].index == 4 && hits[2].index == 1
+        assert hits[0].score > 0.999 && hits[2].score > 0.70 && hits[2].score < 0.71
+    }
+    assert top_k_f32(query, floats, 0).len() == 0
+    assert top_k_i8(quantize(query), bytes, 99).len() == 5
+}
+
+/// One line of `tests/model/golden.jsonl`: `v` is the vector as int16 LE hex.
+@derive(std.Json)
+struct Golden { t: str, ids: Vec<u32>, v: str }
+
+fn golden_vector(hex: str) -> Vec<f32> fails { std.Malformed } {
+    let bytes = std.enc.hex_decode_vec(hex)?
+    let out: Vec<f32> = []
+    for i in 0..bytes.len() / 2 {
+        let raw = bytes[i * 2].to_u32() | (bytes[i * 2 + 1].to_u32() << 8)
+        let signed = raw.to_i32() - (if raw >= 32768 { 65536i32 } else { 0i32 })
+        out.push(signed.to_f32() / 32767.0)
+    }
+    out
+}
+
+test "the same ids and vectors as Python model2vec" {
+    provide { std.sys.Host } {
+        let path = std.sys.Env.var("ARIVU_MODEL") ?? MODEL.clone()
+        if !std.sys.Fs.exists(path)? {
+            std.sys.Stdio.eprintln("SKIPPED: no model file at $path. Build it with tools/shrink_model.py.")
+            return
+        }
+        let m = load(path)?
+        let goldens = std.sys.Env.var("ARIVU_GOLDEN") ?? GOLDEN.clone()
+        let text = std.sys.Fs.read_text(goldens)?
+        let lines = text.lines()
+        let checked: u64 = 0
+        let wrong: u64 = 0
+        let worst: f32 = 1.0
+        for i in 0..lines.len() {
+            let want = std.json.decode<Golden>(lines[i])?
+            if m.token_ids(want.t) != want.ids {
+                wrong += 1
+                if wrong < 6 { std.sys.Stdio.eprintln("ids differ on line ${i + 1}") }
+            }
+            // An empty `v` with ids is a line of the large ids-only file.
+            if want.v.is_empty() {
+                if want.ids.is_empty() { assert m.embed(want.t).is_none() }
+            } else {
+                let got = m.embed(want.t) ?? []
+                assert got.len() == DIM
+                let close = cosine(got, golden_vector(want.v)?)
+                if close < worst { worst = close }
+            }
+            checked += 1
+        }
+        std.sys.Stdio.eprintln("$checked texts, $wrong with different ids, worst cosine $worst")
+        assert checked >= 100
+        assert wrong == 0
+        assert worst >= 0.999
+    }
+}

@@ -1,0 +1,6 @@
+/// Connection keys: making them and fingerprinting them. No storage.
+Package {
+    name: "auth"
+    src: "."
+    caps: [.Random]
+}

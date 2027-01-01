@@ -1,0 +1,182 @@
+/// Limits that keep one call from failing or from holding the single thread.
+namespace core
+
+/// Live memories written straight into the table, without history, to keep the
+/// test quick and small. Memory number `i` gets the title `Bulk i`.
+fn bulk(mut s: Store, count: u64, text: str) needs { std.sys.Fs } fails { Error } {
+    run(mut s.db, "BEGIN IMMEDIATE")?
+    for i in 0..count {
+        let title = "Bulk $i"
+        let _ = exec(
+            mut s.db,
+            "INSERT INTO memory (title, fold, text, version, origin, created, updated) VALUES (?, ?, ?, 1, 1, ?, ?)",
+            [txt(title), txt(fold_title(title)), txt(text), int(i.to_i64()), int(i.to_i64())],
+        )?
+    }
+    run(mut s.db, "COMMIT")?
+}
+
+test "limits: search works past 128 MiB of live text" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        let big = std.text.join(Vec.filled(MAX_TEXT_BYTES / 16, "filler filler..."), "")
+        bulk(mut s, 132, big)?
+        let _ = exec(mut s.db, "UPDATE memory SET text = 'the needle' WHERE id = 1", [])?
+        let found = s.search_scan("needle", 8)?
+        assert found.hits.len() == 1 && !found.more
+        assert found.hits[0].id == 1
+        let newest = s.search_scan("", 8)?
+        assert newest.hits.len() == 8 && newest.more
+        assert newest.hits[0].id == 132
+    }
+}
+
+test "limits: search says when more matched than it returns" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        bulk(mut s, 3, "common words")?
+        let _ = exec(mut s.db, "UPDATE memory SET title = 'common' WHERE id = 1", [])?
+        let two = s.search_scan("common", 2)?
+        assert two.hits.len() == 2 && two.more
+        // A title match comes first although it is the oldest.
+        assert two.hits[0].id == 1 && two.hits[1].id == 3
+        assert !s.search_scan("common", 3)?.more
+        assert !s.search_scan("", 3)?.more
+        assert s.search_scan("", 2)?.more
+    }
+}
+
+fn links(from: u64, count: u64) -> str {
+    let out = ""
+    for i in from..from + count { out.push("[[t$i]]\n") }
+    out
+}
+
+test "limits: one memory holds at most 1,000 different link targets" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        // Repeats, also in other capitals, are one target.
+        let full = links(0, 1000)
+        full.push(links(0, 1000))
+        full.push("[[T0]]\n")
+        let a = add(mut s, "Full", full)?
+        let b = add(mut s, "Half", links(1000, 600))?
+        let before = everything(mut s)?
+        let .Err(e) = try s.create(ME, "Over", links(0, 1001)) else { assert false; return }
+        let .TooManyLinks { count } = e else { assert false; return }
+        assert count == 1001
+        assert code_of(try s.update(ME, at(a), .None, .Some(links(0, 1001)))) == "too_many_links"
+        assert code_of(try s.append(ME, a.id, .None, "[[new]]")) == "too_many_links"
+        assert code_of(try s.link_add(ME, a.id, .None, "new")) == "too_many_links"
+        assert code_of(try s.alter(ME, at(a), "[[T0]]", "[[new]]")) == "too_many_links"
+        assert code_of(try s.alter_section(ME, at(add(mut s, "Sec", "# H\n")?), "H", links(0, 1001))) == "too_many_links"
+        let combined = links(0, 1001)
+        assert code_of(try s.merge(ME, at(a), [at(b)], "Full", combined)) == "too_many_links"
+        assert s.read(a.id)?.version == 1
+        assert everything(mut s)?.contains(before[0..100])
+        // A link to the memory's own new title adds nothing.
+        let renamed = s.rename(ME, at(a), "Still full")?
+        let _ = add(mut s, "Linker", "[[Still full]]")?
+        assert code_of(try s.rename(ME, at(renamed), "t5")) == "ok"
+    }
+}
+
+/// A memory stored before the limit existed, with 1,001 targets.
+fn over_limit(mut s: Store) -> Written needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    in_transaction(mut s.db, "BEGIN IMMEDIATE") { mut db =>
+        let ctx = begin_change(mut db, ME, .Create, .None)?
+        let state = State { title: "Old", text: links(0, 1001), trashed: .None, merged_into: .None }
+        let id = create_memory(mut db, ctx, state)?
+        set_touched(mut db, ctx, 1)?
+        Written { id, version: 1, change: ctx.change }
+    }?
+}
+
+test "limits: a stored memory over the link limit can be removed, restored, undone and shrunk" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        let old = over_limit(mut s)?
+        let gone = s.remove(ME, at(old))?
+        let back = s.restore(ME, old.id)?
+        let more = s.append(ME, old.id, .None, "words [[t1]]")?
+        assert code_of(try s.append(ME, old.id, .None, "[[new]]")) == "too_many_links"
+        let small = s.update(ME, at(more), .None, .Some("none"))?
+        let _ = s.undo(ME, small.change)?
+        assert s.read(old.id)?.text.starts_with("[[t0]]")
+        let _ = s.undo(ME, more.change)?
+        let _ = s.undo(ME, back.change)?
+        let _ = s.undo(ME, gone.change)?
+        assert broken_invariant(mut s)? == ""
+    }
+}
+
+test "limits: links_of returns one page of each list and how many there are" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        let hub = add(mut s, "Hub", links(0, 10))?
+        for i in 0..4 { let _ = add(mut s, "t${i * 2}", "[[Hub]]")? }
+        let all = s.links_of(hub.id)?
+        assert all.out.len() == 4 && all.out_total == 4
+        assert all.not_written.len() == 6 && all.not_written_total == 6
+        assert all.incoming.len() == 4 && all.incoming_total == 4
+        assert all.out[0].title == "t0" && all.not_written[0] == "t1"
+        let page = s.links_of(hub.id, 3, 2)?
+        assert page.out.len() == 1 && page.out[0].title == "t6" && page.out_total == 4
+        assert page.incoming.len() == 1 && page.incoming_total == 4
+        assert page.not_written.len() == 2 && page.not_written[0] == "t7" && page.not_written_total == 6
+    }
+}
+
+test "limits: opening a current file takes no write lock" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let writer = open(dir)?
+        defer close(move writer)
+        run(mut writer.db, "BEGIN IMMEDIATE")?
+        let _ = exec(mut writer.db, "DELETE FROM link", [])?
+        let other = open(dir)?
+        defer close(move other)
+        assert other.list(Page {})?.is_empty()
+        run(mut writer.db, "ROLLBACK")?
+    }
+}
+
+fn opening(dir: str, wait_ms: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let s = open_waiting(dir, wait_ms)?
+    close(move s)
+}
+
+test "limits: open_waiting waits for a lock as long as it was told to" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let writer = open(dir)?
+        defer close(move writer)
+        // An older version number makes the next open want the write lock.
+        run(mut writer.db, "PRAGMA user_version = 1")?
+        run(mut writer.db, "DROP TABLE connection")?
+        run(mut writer.db, "BEGIN IMMEDIATE")?
+        let timer = std.time.Timer.start()
+        assert code_of(try opening(dir, 2500)) == "busy"
+        let ms = timer.elapsed_ms()
+        assert ms >= 2500 && ms < 6000
+        run(mut writer.db, "ROLLBACK")?
+        opening(dir, 2500)?
+    }
+}

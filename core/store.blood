@@ -1,0 +1,238 @@
+/// Opening the one database file, its private permissions and its schema.
+namespace core
+
+pub const DB_NAME: str = "arivu.db"
+const BUSY_WAIT_MS: i64 = 1000
+/// One attempt at opening waits this long at most. Two processes can block each
+/// other inside SQLite, so each has to let go and try again.
+const OPEN_ATTEMPT_MS: u64 = 100
+/// The log is folded back into the file once it grows past this.
+const LOG_LIMIT_BYTES: u64 = 4194304
+
+/// An open memory database. Use it from one task at a time.
+pub linear struct Store {
+    priv db: bsqlite.Database,
+    priv path: str,
+    priv wait_ms: u64,
+}
+
+/// Each entry takes the file from one schema version to the next. Never edit an
+/// entry that has shipped; add another.
+fn migrations() -> Vec<Vec<str>> {
+    let first: Vec<str> = [
+        "CREATE TABLE memory (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, fold TEXT NOT NULL, text TEXT NOT NULL, version INTEGER NOT NULL, origin INTEGER NOT NULL, created INTEGER NOT NULL, updated INTEGER NOT NULL, trashed INTEGER, merged_into INTEGER)",
+        "CREATE UNIQUE INDEX memory_live_title ON memory (fold) WHERE trashed IS NULL",
+        "CREATE INDEX memory_fold ON memory (fold)",
+        "CREATE INDEX memory_updated ON memory (updated)",
+        "CREATE TABLE version (memory INTEGER NOT NULL, number INTEGER NOT NULL, origin INTEGER NOT NULL, title TEXT NOT NULL, text TEXT NOT NULL, trashed INTEGER, merged_into INTEGER, actor_id INTEGER, actor_name TEXT NOT NULL, time INTEGER NOT NULL, change INTEGER NOT NULL, PRIMARY KEY (memory, number))",
+        "CREATE INDEX version_change ON version (change)",
+        "CREATE TABLE link (source INTEGER NOT NULL, fold TEXT NOT NULL, written TEXT NOT NULL, PRIMARY KEY (source, fold))",
+        "CREATE INDEX link_fold ON link (fold)",
+        "CREATE TABLE change (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, actor_id INTEGER, actor_name TEXT NOT NULL, time INTEGER NOT NULL, undoes INTEGER, touched INTEGER NOT NULL)",
+    ]
+    let second: Vec<str> = [
+        "CREATE TABLE connection (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, fold TEXT NOT NULL, fingerprint TEXT NOT NULL, permission TEXT NOT NULL, created INTEGER NOT NULL, used INTEGER, off INTEGER)",
+        "CREATE UNIQUE INDEX connection_fingerprint ON connection (fingerprint)",
+        "CREATE UNIQUE INDEX connection_live_name ON connection (fold) WHERE off IS NULL",
+        "CREATE INDEX connection_fold ON connection (fold)",
+    ]
+    [move first, move second]
+}
+
+fn schema_version(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { Error } {
+    scalar(mut db, "PRAGMA user_version", [])? ?? 0
+}
+
+/// The schema version, refused if this program cannot use it.
+fn checked_version(mut db: bsqlite.Database, latest: i64) -> i64 needs { std.sys.Fs } fails { Error } {
+    let at = schema_version(mut db)?
+    if at > latest { fail Error.NewerSchema { version: at } }
+    if at < 0 { fail Error.NotArivu }
+    at
+}
+
+/// Applies the missing steps, each in its own transaction with its version
+/// number. A file that is already current is only read.
+fn migrate(mut db: bsqlite.Database, steps: Vec<Vec<str>>) needs { std.sys.Fs } fails { Error } {
+    let latest = steps.len().to_i64()
+    loop {
+        let at = in_transaction(mut db, "BEGIN") { mut tx => checked_version(mut tx, latest)? }?
+        if at == latest { break }
+        in_transaction(mut db, "BEGIN IMMEDIATE") { mut tx =>
+            // Look again: another process may have done this step meanwhile.
+            let at = checked_version(mut tx, latest)?
+            if at < latest {
+                let step = steps.get_view(at.to_u64())
+                let .Some(statements) = step else { fail Error.NotArivu }
+                for i in 0..statements.len() { run(mut tx, statements[i])? }
+                run(mut tx, "PRAGMA user_version = ${at + 1}")?
+            }
+        }?
+    }
+}
+
+/// Refuses a file that group or others can open. A side file may be gone by the
+/// time we look, when another connection closes.
+fn require_private(path: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    match (try std.sys.Fs.stat(path)) {
+        // 63 is the six permission bits of group and others.
+        .Ok(found) => if found.mode.to_u64() & 63 != 0 { fail Error.NotPrivate }
+        .Err(e) => if !(e.kind is .NotFound) { fail e }
+    }
+}
+
+/// Creates the file, private, unless another process has just done so.
+fn create_private(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    match move (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384)) {
+        .Ok(fd) => std.sys.Fs.close(move fd)?
+        .Err(e) => if !(e.kind is .Exists) { fail e }
+    }
+}
+
+/// Creates the folder (0700) and the file (0600), so SQLite's side files are
+/// private too. An existing folder is left as it is.
+fn private_file(state: str, path: str) needs { std.sys.Fs } fails { Error } {
+    try {
+        if !std.sys.Fs.exists(state)? {
+            // A bare name such as `state` has no parent to create.
+            let parent = std.path.parent(state) ?? ""
+            if !parent.is_empty() { std.sys.Fs.make_dir_all(parent)? }
+            match (try std.sys.Fs.create_dir_mode(state, 448)) {
+                .Ok(_) => ()
+                .Err(e) => if !(e.kind is .Exists) { fail e }
+            }
+        }
+        if !std.sys.Fs.exists(path)? { create_private(path)? }
+        require_private(path)?
+        for side in ["-wal", "-shm"] {
+            let beside = path.clone()
+            beside.push(side)
+            require_private(beside)?
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => fail Error.Storage { kind }
+        e => fail e
+    }
+}
+
+/// A connection in WAL mode that flushes every commit to disk.
+fn connect(path: str, wait_ms: u64 = 1000) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    // Titles are untrusted, so query hash tables get a secret key.
+    let key = try { std.crypto.SipKey.random()? } catch { _ => fail Error.Storage { kind: .Other { code: 0 } } }
+    let db = match move (try bsqlite.Database.open_rw_with_key(path, key)) {
+        .Ok(opened) => opened
+        .Err(e) => fail db_error(e)
+    }
+    // A failure below has to close the connection first.
+    let checked = try { prepare_connection(mut db, wait_ms)? }
+    if checked is .Err(e) {
+        bsqlite.Database.close(move db)
+        fail e
+    }
+    db
+}
+
+/// Refuses a file that is not empty and not one of Arivu's.
+fn require_ours(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Error } {
+    let at = checked_version(mut db, migrations().len().to_i64())?
+    let tables = scalar(mut db, "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name IN ('memory', 'version', 'link', 'change', 'connection')", [])? ?? 0
+    let others = scalar(mut db, "SELECT count(*) FROM sqlite_schema", [])? ?? 0
+    if (at == 0 && others != 0) || (at > 0 && tables != (if at == 1 { 4 } else { 5 })) { fail Error.NotArivu }
+}
+
+fn busy_wait(wait_ms: u64) -> std.time.Duration {
+    std.time.millis(std.num.min(wait_ms, 3600000u64).to_i64())
+}
+
+fn prepare_connection(mut db: bsqlite.Database, wait_ms: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    db.set_busy_timeout(busy_wait(wait_ms))
+    db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    match (try db.seed_random()) {
+        .Ok(_) => ()
+        .Err(e) => fail db_error(e)
+    }
+    // Look before writing anything, so a newer or foreign file stays untouched.
+    // One transaction, so that another process cannot change it in between.
+    in_transaction(mut db, "BEGIN") { mut tx => require_ours(mut tx)? }?
+    run(mut db, "PRAGMA journal_mode = WAL")?
+    run(mut db, "PRAGMA synchronous = FULL")?
+    // `bsqlite` reports a failed automatic checkpoint as a failed COMMIT, even
+    // though the change is already saved. We checkpoint separately instead.
+    run(mut db, "PRAGMA wal_autocheckpoint = 0")?
+}
+
+/// Opens `<state>/arivu.db`, creating or upgrading it as needed. A lock held by
+/// someone else is waited for at most 1 second, here and in every later call.
+pub fn open(state: str) -> Store needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    open_waiting(state, BUSY_WAIT_MS.to_u64())?
+}
+
+/// `open` with another limit for lock waits. Command line callers use about 15000.
+/// SQLite reports some clashes at once, without waiting, so opening is tried
+/// again until the same limit has passed.
+pub fn open_waiting(state: str, wait_ms: u64) -> Store
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let path = std.path.join(state, DB_NAME)
+    private_file(state, path)?
+    let timer = std.time.Timer.start()
+    let pause: u64 = 5
+    loop {
+        let tried = try open_once(path, wait_ms)
+        match move tried {
+            .Ok(store) => break store
+            .Err(e) => if !(e is .Busy) || timer.elapsed_ms() >= wait_ms { fail e }
+        }
+        // Uneven, so that processes do not keep meeting each other.
+        let uneven = std.sys.Clock.wall().ns.to_u64() / 1000 % pause
+        std.time.sleep(std.time.millis((pause + uneven).to_i64()))
+        pause = std.num.min(pause * 2, 50u64)
+    }
+}
+
+fn open_once(path: str, wait_ms: u64) -> Store needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let db = connect(path, std.num.min(wait_ms, OPEN_ATTEMPT_MS))?
+    let done = try { migrate(mut db, migrations())? }
+    if done is .Err(e) {
+        bsqlite.Database.close(move db)
+        fail e
+    }
+    db.set_busy_timeout(busy_wait(wait_ms))
+    Store { db, path: path.clone(), wait_ms }
+}
+
+pub fn close(move store: Store) needs { std.sys.Fs } {
+    let Store { db, .. } = move store
+    bsqlite.Database.close(move db)
+}
+
+/// After a failed disk write `bsqlite` refuses all further use of a connection,
+/// so start a new one.
+fn Store.reconnect(mut s: Store) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    if !s.db.is_poisoned() { return }
+    let fresh = connect(s.path, s.wait_ms)?
+    let old = std.mem.replace(mut s.db, move fresh)
+    bsqlite.Database.close(move old)
+}
+
+/// Whether the log has grown enough to fold back into the file.
+fn log_is_long(path: str) -> bool needs { std.sys.Fs } {
+    let log = path.clone()
+    log.push("-wal")
+    match (try std.sys.Fs.stat(log)) {
+        .Ok(found) => found.len > LOG_LIMIT_BYTES
+        .Err(_) => false
+    }
+}
+
+/// Run before every call. The checkpoint happens between transactions, and its
+/// failure changes nothing that was saved, so it is not reported.
+fn Store.heal(mut s: Store) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    s.reconnect()?
+    if !log_is_long(s.path) { return }
+    match (try s.db.exec("PRAGMA wal_checkpoint(TRUNCATE)")) {
+        .Ok(_) | .Err(_) => ()
+    }
+    s.reconnect()?
+}

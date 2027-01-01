@@ -1,0 +1,138 @@
+/// AI connections. Only the SHA-256 fingerprint of a key is ever stored.
+namespace core
+
+pub const MAX_NAME_CHARS: u64 = 60
+/// `used` is saved at most this often, so that reads do not turn into writes.
+const USED_EVERY_NS: i64 = 60000000000
+
+@derive(Copy, Eq)
+pub enum Permission {
+    ReadOnly,
+    Change,
+}
+
+/// Times are nanoseconds since 1970.
+pub struct Connection {
+    pub id: i64,
+    pub name: str,
+    pub permission: Permission,
+    pub created: i64,
+    pub used: Option<i64>,
+    pub off: Option<i64>,
+}
+
+fn clean_name(raw: str) -> str fails { Error } {
+    let name = trim_space(raw)
+    let count: u64 = 0
+    let visible: u64 = 0
+    for c in name.chars() {
+        let code: u32 = c
+        if code < 32 || (code >= 127 && code <= 159) || code == 8232 || code == 8233 || invisible(code) {
+            fail Error.BadName
+        }
+        if code != 8204 && code != 8205 { visible += 1 }
+        count += 1
+    }
+    if visible == 0 || count > MAX_NAME_CHARS { fail Error.BadName }
+    name.clone()
+}
+
+fn permission_name(permission: Permission) -> str {
+    match permission {
+        .ReadOnly => "read"
+        .Change => "change"
+    }
+}
+
+const CONNECTION_COLUMNS: str = "SELECT id, name, permission, created, used, off FROM connection"
+
+fn connection_at(rows: bsqlite.RowSet, row: u64) -> Connection fails { Error } {
+    let permission = match col_str(rows, row, 2)? {
+        "read" => Permission.ReadOnly
+        "change" => Permission.Change
+        _ => fail Error.Corrupt
+    }
+    Connection {
+        id: col_int(rows, row, 0)?,
+        name: col_str(rows, row, 1)?,
+        permission,
+        created: col_int(rows, row, 3)?,
+        used: col_opt_int(rows, row, 4)?,
+        off: col_opt_int(rows, row, 5)?,
+    }
+}
+
+/// Saves a new connection and returns its id. Ids are never reused.
+pub fn Store.connection_add(mut s: Store, name: str, fingerprint: str, permission: Permission) -> i64
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let stored = clean_name(name)?
+    s.heal()?
+    let now = std.sys.Clock.wall().ns
+    in_transaction(mut s.db, "BEGIN IMMEDIATE") { mut db =>
+        let fold = fold_title(stored)
+        let taken = scalar(mut db, "SELECT id FROM connection WHERE fold = ? AND off IS NULL", [txt(fold)])?
+        if taken.is_some() { fail Error.NameTaken }
+        let _ = exec(
+            mut db,
+            "INSERT INTO connection (name, fold, fingerprint, permission, created) VALUES (?, ?, ?, ?, ?)",
+            [txt(stored), txt(fold), txt(fingerprint), txt(permission_name(permission)), int(now)],
+        )?
+        db.last_insert_rowid()
+    }?
+}
+
+/// Every connection, turned-off ones too, oldest first.
+pub fn Store.connections(mut s: Store) -> Vec<Connection>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    s.heal()?
+    let sql = CONNECTION_COLUMNS.clone()
+    sql.push(" ORDER BY id")
+    let rows = query(mut s.db, sql, [])?
+    let out: Vec<Connection> = []
+    for r in 0..rows.len() { out.push(connection_at(rows, r)?) }
+    out
+}
+
+/// The active connection whose key has this fingerprint. Read from the file on
+/// every call, so turning a key off works at once.
+pub fn Store.connection_for(mut s: Store, fingerprint: str) -> Option<Connection>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    s.heal()?
+    let sql = CONNECTION_COLUMNS.clone()
+    sql.push(" WHERE fingerprint = ? AND off IS NULL")
+    let rows = query(mut s.db, sql, [txt(fingerprint)])?
+    if rows.is_empty() { return .None }
+    .Some(connection_at(rows, 0)?)
+}
+
+/// Turns a connection off. Doing it again changes nothing.
+pub fn Store.connection_off(mut s: Store, id: i64)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    s.heal()?
+    let now = std.sys.Clock.wall().ns
+    in_transaction(mut s.db, "BEGIN IMMEDIATE") { mut db =>
+        let found = scalar(mut db, "SELECT id FROM connection WHERE id = ?", [int(id)])?
+        if found.is_none() { fail Error.NotFound { id } }
+        let _ = exec(mut db, "UPDATE connection SET off = ? WHERE id = ? AND off IS NULL", [int(now), int(id)])?
+    }?
+}
+
+/// Records that a connection was used. Writes nothing if it did so in the last minute.
+pub fn Store.connection_used(mut s: Store, seen: Connection)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let now = std.sys.Clock.wall().ns
+    // A clock set back would otherwise leave `used` in the future for good.
+    if seen.used is .Some(at) && now >= at && now - at < USED_EVERY_NS { return }
+    s.heal()?
+    let _ = exec(mut s.db, "UPDATE connection SET used = ? WHERE id = ?", [int(now), int(seen.id)])?
+}

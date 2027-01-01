@@ -1,0 +1,222 @@
+/// Reading: memories, lists, links, history and changes.
+namespace core
+
+/// `(limit, offset)` to bind, kept within range.
+fn page_params(page: Page) -> (i64, i64) {
+    let limit = std.num.clamp(page.limit, 1u64, MAX_PAGE)
+    let offset = std.num.min(page.offset, 1000000000u64)
+    (limit.to_i64(), offset.to_i64())
+}
+
+fn memory_of(current: Current) -> Memory {
+    Memory {
+        id: current.id,
+        title: current.state.title.clone(),
+        text: current.state.text.clone(),
+        version: current.version,
+        created: current.created,
+        updated: current.updated,
+        trashed: current.state.trashed,
+        merged_into: current.state.merged_into,
+    }
+}
+
+/// One memory, also if it is in Trash (`trashed` says so).
+pub fn Store.read(mut s: Store, id: i64) -> Memory
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    s.heal()?
+    memory_of(load(mut s.db, id)?)
+}
+
+/// The live memory with this title, ignoring case.
+pub fn Store.find(mut s: Store, title: str) -> Option<i64>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    s.heal()?
+    live_with_title(mut s.db, trim_space(title))?
+}
+
+pub fn Store.read_section(mut s: Store, id: i64, heading: str) -> Section
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    s.heal()?
+    let current = expect_live(mut s.db, id, .None)?
+    let (from, to) = find_section(current.state.text, heading)?
+    Section { body: current.state.text[from..to].clone(), version: current.version }
+}
+
+fn entries(mut db: bsqlite.Database, sql: str, page: Page) -> Vec<Entry> needs { std.sys.Fs } fails { Error } {
+    let (limit, offset) = page_params(page)
+    let rows = query(mut db, sql, [int(limit), int(offset)])?
+    let out: Vec<Entry> = []
+    for r in 0..rows.len() {
+        out.push(Entry {
+            id: col_int(rows, r, 0)?,
+            title: col_str(rows, r, 1)?,
+            version: col_int(rows, r, 2)?,
+            updated: col_int(rows, r, 3)?,
+            trashed: col_opt_int(rows, r, 4)?,
+        })
+    }
+    out
+}
+
+/// Live memories, most recently changed first.
+pub fn Store.list(mut s: Store, page: Page) -> Vec<Entry>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    s.heal()?
+    entries(mut s.db, "SELECT id, title, version, updated, trashed FROM memory WHERE trashed IS NULL ORDER BY updated DESC, id DESC LIMIT ? OFFSET ?", page)?
+}
+
+pub fn Store.list_trash(mut s: Store, page: Page) -> Vec<Entry>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    s.heal()?
+    entries(mut s.db, "SELECT id, title, version, updated, trashed FROM memory WHERE trashed IS NOT NULL ORDER BY trashed DESC, id DESC LIMIT ? OFFSET ?", page)?
+}
+
+fn link_targets(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> Vec<LinkTo>
+    needs { std.sys.Fs }
+    fails { Error }
+{
+    let rows = query(mut db, sql, params)?
+    let out: Vec<LinkTo> = []
+    for r in 0..rows.len() {
+        out.push(LinkTo { id: col_int(rows, r, 0)?, title: col_str(rows, r, 1)? })
+    }
+    out
+}
+
+fn count_rows(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> u64 needs { std.sys.Fs } fails { Error } {
+    (scalar(mut db, sql, params)? ?? 0).to_u64()
+}
+
+/// What a memory links to and what links to it: of each list, up to `limit`
+/// entries after the first `from`. A memory in Trash has neither.
+pub fn Store.links_of(mut s: Store, id: i64, from: u64 = 0, limit: u64 = MAX_LINKS) -> Links
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    s.heal()?
+    let most = std.num.min(limit, MAX_LINKS).to_i64()
+    let skip = std.num.min(from, 1000000000u64).to_i64()
+    in_transaction(mut s.db, "BEGIN") { mut db =>
+        let current = load(mut db, id)?
+        let links = Links { out: [], incoming: [], not_written: [], out_total: 0, incoming_total: 0, not_written_total: 0 }
+        if current.state.trashed.is_none() {
+            links.out = link_targets(
+                mut db,
+                "SELECT m.id, m.title FROM link l JOIN memory m ON m.fold = l.fold AND m.trashed IS NULL WHERE l.source = ? ORDER BY l.rowid LIMIT ? OFFSET ?",
+                [int(id), int(most), int(skip)],
+            )?
+            links.out_total = count_rows(mut db, "SELECT count(*) FROM link l JOIN memory m ON m.fold = l.fold AND m.trashed IS NULL WHERE l.source = ?", [int(id)])?
+            let rows = query(
+                mut db,
+                "SELECT l.written FROM link l LEFT JOIN memory m ON m.fold = l.fold AND m.trashed IS NULL WHERE l.source = ? AND m.id IS NULL ORDER BY l.rowid LIMIT ? OFFSET ?",
+                [int(id), int(most), int(skip)],
+            )?
+            for r in 0..rows.len() { links.not_written.push(col_str(rows, r, 0)?) }
+            // Live titles are unique, so every other row of this memory is not written.
+            links.not_written_total = count_rows(mut db, "SELECT count(*) FROM link WHERE source = ?", [int(id)])? - links.out_total
+            let fold = fold_title(current.state.title)
+            links.incoming = link_targets(
+                mut db,
+                "SELECT m.id, m.title FROM link l JOIN memory m ON m.id = l.source WHERE l.fold = ? ORDER BY m.id LIMIT ? OFFSET ?",
+                [txt(fold), int(most), int(skip)],
+            )?
+            links.incoming_total = count_rows(mut db, "SELECT count(*) FROM link WHERE fold = ?", [txt(fold)])?
+        }
+        links
+    }?
+}
+
+fn actor_of(rows: bsqlite.RowSet, row: u64, id_column: u64) -> Actor fails { Error } {
+    match col_opt_int(rows, row, id_column)? {
+        .Some(id) => Actor.Connection { id, name: col_str(rows, row, id_column + 1)? }
+        .None => Actor.Owner
+    }
+}
+
+/// Columns: number, title, trashed, actor_id, actor_name, time, change.
+fn version_info(rows: bsqlite.RowSet, row: u64) -> VersionInfo fails { Error } {
+    VersionInfo {
+        number: col_int(rows, row, 0)?,
+        title: col_str(rows, row, 1)?,
+        trashed: col_opt_int(rows, row, 2)?.is_some(),
+        actor: actor_of(rows, row, 3)?,
+        time: col_int(rows, row, 5)?,
+        change: col_int(rows, row, 6)?,
+    }
+}
+
+/// A memory's versions, newest first, without their text.
+pub fn Store.history(mut s: Store, id: i64, page: Page) -> Vec<VersionInfo>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    s.heal()?
+    let (limit, offset) = page_params(page)
+    let rows = query(
+        mut s.db,
+        "SELECT number, title, trashed, actor_id, actor_name, time, change FROM version WHERE memory = ? ORDER BY number DESC LIMIT ? OFFSET ?",
+        [int(id), int(limit), int(offset)],
+    )?
+    let out: Vec<VersionInfo> = []
+    for r in 0..rows.len() { out.push(version_info(rows, r)?) }
+    out
+}
+
+pub fn Store.read_version(mut s: Store, id: i64, number: i64) -> Version
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    s.heal()?
+    let rows = query(
+        mut s.db,
+        "SELECT number, title, trashed, actor_id, actor_name, time, change, text, merged_into FROM version WHERE memory = ? AND number = ?",
+        [int(id), int(number)],
+    )?
+    if rows.is_empty() { fail Error.NotFound { id } }
+    Version { info: version_info(rows, 0)?, text: col_str(rows, 0, 7)?, merged_into: col_opt_int(rows, 0, 8)? }
+}
+
+/// Every change, newest first, with the memories it touched.
+pub fn Store.changes(mut s: Store, page: Page) -> Vec<ChangeInfo>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    s.heal()?
+    let (limit, offset) = page_params(page)
+    in_transaction(mut s.db, "BEGIN") { mut db =>
+        let rows = query(
+            mut db,
+            "SELECT id, kind, actor_id, actor_name, time, undoes FROM change ORDER BY id DESC LIMIT ? OFFSET ?",
+            [int(limit), int(offset)],
+        )?
+        let out: Vec<ChangeInfo> = []
+        for r in 0..rows.len() {
+            let id = col_int(rows, r, 0)?
+            let found = query(mut db, "SELECT memory, number, title FROM version WHERE change = ? ORDER BY memory", [int(id)])?
+            let memories: Vec<Touched> = []
+            for m in 0..found.len() {
+                memories.push(Touched { id: col_int(found, m, 0)?, version: col_int(found, m, 1)?, title: col_str(found, m, 2)? })
+            }
+            out.push(ChangeInfo {
+                id,
+                kind: kind_of(col_str(rows, r, 1)?)?,
+                actor: actor_of(rows, r, 2)?,
+                time: col_int(rows, r, 4)?,
+                undoes: col_opt_int(rows, r, 5)?,
+                memories,
+            })
+        }
+        out
+    }?
+}

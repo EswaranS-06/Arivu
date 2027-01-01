@@ -1,0 +1,77 @@
+/// Title rules. Two titles are the same if their simple case folding matches
+/// (`std.text.fold_char`): "ß" and "ss" differ, and composed and decomposed
+/// accents differ, because std offers no full folding or normalisation.
+namespace core
+
+/// Removes Unicode white space from both ends. The result is a view.
+fn trim_space(s: str) -> str {
+    let start = s.len()
+    let end: u64 = 0
+    let at: u64 = 0
+    for c in s.chars() {
+        let next = at + std.text.decode_char(s, at).len
+        if !std.text.is_whitespace(c) {
+            if start == s.len() { start = at }
+            end = next
+        }
+        at = next
+    }
+    if start >= end { return s[0..0] }
+    s[start..end]
+}
+
+fn bad_title_char(code: u32) -> bool {
+    code < 32 || (code >= 127 && code <= 159) || code == 8232 || code == 8233 ||
+        code == 91 || code == 93 || code == 124 || code == 35 || code == 96 || invisible(code)
+}
+
+/// Characters that cannot be seen: zero width space, word joiner, byte order
+/// mark and the text direction controls. The two joiners Indian scripts need
+/// (U+200C, U+200D) are allowed.
+fn invisible(code: u32) -> bool {
+    code == 8203 || code == 8288 || code == 65279 || code == 8206 || code == 8207 ||
+        (code >= 8234 && code <= 8238) || (code >= 8294 && code <= 8297)
+}
+
+/// The title as it will be stored (trimmed), or why it cannot be used.
+fn clean_title(raw: str) -> str fails { Error } {
+    let title = trim_space(raw)
+    if title.is_empty() { fail Error.TitleEmpty }
+    let count: u64 = 0
+    for c in title.chars() {
+        let code: u32 = c
+        if bad_title_char(code) { fail Error.TitleBadChar }
+        count += 1
+        if count > MAX_TITLE_CHARS { fail Error.TitleTooLong }
+    }
+    // `[[title\]]` would not read back: `\` before `]` or `|` is an escape.
+    if title.ends_with("\\") { fail Error.TitleBadChar }
+    title.clone()
+}
+
+/// The key titles are compared by.
+fn fold_title(title: str) -> str {
+    let out = ""
+    for c in title.chars() {
+        std.text.push_char(mut out, std.text.fold_char(c))
+    }
+    out
+}
+
+fn check_size(text: str) fails { Error } {
+    if text.len() > MAX_TEXT_BYTES { fail Error.TextTooLarge { bytes: text.len() } }
+}
+
+/// Refuses a text that links to more than `MAX_LINKS` titles. As with size, a
+/// memory stored over the limit may be changed if it links to no more than before.
+/// A link rewrite (`repointed`) only turns titles into one title, so it never
+/// adds a target.
+fn check_links(text: str, old: str) fails { Error } {
+    let count = link_targets_in(text).len()
+    if count > MAX_LINKS && count > link_targets_in(old).len() { fail Error.TooManyLinks { count } }
+}
+
+/// A memory already over the limit (a rename grew it) may shrink, not grow.
+fn check_growth(text: str, old_len: u64) fails { Error } {
+    if text.len() > old_len { check_size(text)? }
+}

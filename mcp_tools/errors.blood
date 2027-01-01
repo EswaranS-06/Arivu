@@ -1,0 +1,58 @@
+/// Every `core.Error` in plain words, with what to do next. There is no
+/// catch-all arm on purpose: a new error must be given its own words.
+namespace mcp_tools
+
+fn said(code: str, message: str) -> Refused {
+    Refused { message: message.clone(), data: "", code: code.clone() }
+}
+
+fn with_data(code: str, message: str, data: str) -> Refused {
+    Refused { message: message.clone(), data: data.clone(), code: code.clone() }
+}
+
+/// `reading` says that the call was only looking, so nothing can be half done.
+fn explain(error: core.Error, reading: bool = false) -> Refused {
+    let code = error.code()
+    match error {
+        .NotFound { id } => said(code, "Nothing has the number $id. Use memory_search to find a memory, or memory_undo without arguments to list changes.")
+        .InTrash { id } => said(code, "Memory $id is in Trash. Undo the change that removed it (memory_undo lists changes), or ask the owner.")
+        .NotInTrash { id } => said(code, "Memory $id is not in Trash, so there is nothing to restore.")
+        .Conflict { id, version, title, text } => {
+            let shown = cut(text, REPLY_BYTES)
+            let more = if shown.len() < text.len() { " Only its first ${shown.len()} bytes are shown; memory_read with from=${shown.len()} gives the rest." } else { "" }
+            with_data(code, "Memory $id changed since you read it. It is now version $version. Redo your change on the current title and text below, with version $version.$more", "title: $title\n\n$shown")
+        }
+        .ChangedSince { id, title } => with_data(code, "Cannot undo: memory $id changed after that change. Undo the later changes first (memory_undo lists them).", "title: $title")
+        .TitleEmpty => said(code, "The title is empty. Give a short title.")
+        .TitleTooLong => said(code, "The title is too long. Use at most 200 characters.")
+        .TitleBadChar => said(code, "A title cannot hold line breaks, control or invisible characters, backticks, [ ] | # or end with a backslash. Change the title.")
+        .TitleTaken { id, title } => with_data(code, "Memory $id already has this title. Read and change that one, or choose another title.", "title: $title")
+        .TextTooLarge { bytes } => said(code, "The text would be $bytes bytes; the limit is 1048576. Split it into several linked memories.")
+        .TooManyLinks { count } => said(code, "The text would link to $count different titles; one memory can link to at most 1000. Nothing was saved. Split it into several linked memories.")
+        .LinkerTooLarge { id, title } => with_data(code, "Memory $id links here and would grow too large when its links are rewritten. Shorten that memory first.", "title: $title")
+        .RewriteFailed { id, title } => with_data(code, "The links in memory $id cannot be rewritten safely. Edit its links by hand first.", "title: $title")
+        .SectionBroken => said(code, "That would swallow or cut short a section. Do not put a heading of the same or a higher level, or an unclosed code fence, in the new section text.")
+        .NothingToChange => said(code, "Nothing would change, so nothing was saved.")
+        .MatchEmpty => said(code, "\"old\" is empty. Give the exact text to replace.")
+        .MatchNone => said(code, "\"old\" is not in this memory. Read it with memory_read and copy the text exactly.")
+        .MatchMany => said(code, "\"old\" occurs more than once. Give a longer piece that occurs only once.")
+        .SectionNone => said(code, "This memory has no section with that heading. Read it with memory_read to see its headings.")
+        .SectionMany { count } => said(code, "$count sections have that heading. Use memory_alter with old and new instead.")
+        .AlreadyLinked => said(code, "This memory already links to that title.")
+        .LinkNotAdded => said(code, "The link would land inside code, so it was not added. Close the code block in the text first.")
+        .NotRelated => said(code, "There is no such link under the \"Related\" heading at the end. Edit the text with memory_alter instead.")
+        .BadMerge => said(code, "Give at least one source, each only once, and do not list the target as a source.")
+        .OwnerOnly => said(code, "Only the owner can do that, on the website.")
+        .CannotUndo => said(code, "That change removed something for good and cannot be undone.")
+        .Purged => said(code, "A memory in that change was deleted for good, so it cannot be undone.")
+        .BadName => said(code, "A connection name is 1 to 60 visible characters.")
+        .NameTaken => said(code, "An active connection already has that name.")
+        .NewerSchema { version } => said(code, "The memory file is from a newer Arivu (schema $version). Tell the owner to update Arivu.")
+        .NotArivu => said(code, "The memory file is not an Arivu file. Tell the owner.")
+        .NotPrivate => said(code, "The memory file can be read by other users. Tell the owner to set its mode to 0600.")
+        .Busy => said(code, "Arivu is busy saving something else. Nothing was changed; try again in a moment.")
+        .Corrupt => said(code, "The memory file looks damaged. Stop changing it and tell the owner.")
+        .Database { .. } => said(code, if reading { "The database failed, so this could not be read. Try again, and tell the owner." } else { "The database failed and the change was not confirmed. Check with memory_search before trying again, and tell the owner." })
+        .Storage { .. } => said(code, "The disk could not be read or written. Tell the owner.")
+    }
+}

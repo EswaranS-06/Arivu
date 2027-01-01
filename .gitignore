@@ -1,5 +1,6 @@
 # Private data: this repo is public
 data/
+state/
 .env
 .env.*
 !.env.example
@@ -19,3 +20,6 @@ target/
 build/
 models/
 *.onnx
+
+# Python leftovers
+__pycache__/

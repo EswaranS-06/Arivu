@@ -1,0 +1,160 @@
+/// The `key` commands. They open the same file as a running server, which sees
+/// every change on its next request.
+namespace app
+
+/// How long a key command waits for the server to finish writing.
+const KEY_WAIT_MS: u64 = 15000
+
+const USAGE: str = """
+Usage:
+  arivu [serve]                  start the server
+  arivu key add NAME [--read-only]  make a key (shown once)
+  arivu key list                 list the connections
+  arivu key off ID               turn a key off
+  arivu stdio                    connect an AI that starts local programs
+  arivu help
+
+Settings: ARIVU_BIND, ARIVU_STATE. For stdio: ARIVU_URL, ARIVU_KEY.
+"""
+
+enum Command {
+    Serve,
+    Help,
+    Stdio,
+    KeyAdd { name: str, permission: core.Permission },
+    KeyList,
+    KeyOff { id: i64 },
+}
+
+/// A command line that cannot be run. `message` says what to type instead.
+struct BadCommand { message: str }
+
+fn bad_command(message: str) -> BadCommand { BadCommand { message: message.clone() } }
+
+fn parse_command(args: [str]) -> Command fails { BadCommand } {
+    if args.is_empty() { return .Serve }
+    match args[0].clone() {
+        "serve" => if args.len() == 1 { return .Serve }
+        "help" | "--help" | "-h" => return .Help
+        "stdio" => {
+            if args.len() == 1 { return .Stdio }
+            fail bad_command("stdio takes no arguments. Put the key in ARIVU_KEY: other users can see a command line.")
+        }
+        "key" => return parse_key_command(args)?
+        _ => ()
+    }
+    fail bad_command("Unknown command. Run: arivu help")
+}
+
+fn parse_key_command(args: [str]) -> Command fails { BadCommand } {
+    let what = if args.len() > 1 { args[1].clone() } else { "" }
+    if what == "list" && args.len() == 2 { return .KeyList }
+    if what == "off" && args.len() == 3 {
+        let number = std.num.parse_i64(args[2]) ?? 0
+        if number < 1 { fail bad_command("Give the connection's number, as shown by: arivu key list") }
+        return .KeyOff { id: number }
+    }
+    if what == "add" {
+        let permission = core.Permission.Change
+        let names: Vec<str> = []
+        for i in 2..args.len() {
+            if args[i] == "--read-only" {
+                permission = .ReadOnly
+            } else if args[i].starts_with("--") {
+                fail bad_command("The only option is --read-only.")
+            } else {
+                names.push(args[i].clone())
+            }
+        }
+        if names.len() != 1 { fail bad_command("Give one name, in quotes if it has spaces: arivu key add \"My laptop\"") }
+        return .KeyAdd { name: names[0].clone(), permission }
+    }
+    fail bad_command("Use: arivu key add NAME [--read-only], arivu key list, or arivu key off ID")
+}
+
+fn permission_words(permission: core.Permission) -> str {
+    match permission {
+        .ReadOnly => "read only"
+        .Change => "read and change"
+    }
+}
+
+fn time_words(ns: i64) -> str {
+    // Whole seconds are enough to read.
+    std.time.format_rfc3339(std.time.Timestamp { ns: ns - ns % 1000000000 })
+}
+
+/// One line for each connection. Nothing here comes from a key.
+fn connection_line(c: core.Connection) -> str {
+    let used = match c.used {
+        .Some(at) => time_words(at)
+        .None => "never"
+    }
+    let state = match c.off {
+        .Some(at) => "off since ${time_words(at)}"
+        .None => "on"
+    }
+    "${c.id}  ${c.name}  (${permission_words(c.permission)}, $state)  made ${time_words(c.created)}, last used $used\n"
+}
+
+fn key_command(mut store: core.Store, command: Command)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { core.Error, std.sys.IoError, std.os.Errno }
+{
+    match command {
+        .KeyAdd { name, permission } => {
+            let key = auth.new_key()?
+            let id = store.connection_add(name, auth.fingerprint(key), permission)?
+            std.sys.Stdio.eprintln("Connection $id added (${permission_words(permission)}). The key below is shown only now.")
+            let line = key.clone()
+            line.push("\n")
+            std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())?
+        }
+        .KeyList => {
+            let all = store.connections()?
+            let out = if all.is_empty() { "No connections yet. Make one with: arivu key add NAME\n" } else { "" }
+            for i in 0..all.len() { out.push(connection_line(all[i])) }
+            std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
+        }
+        .KeyOff { id } => {
+            store.connection_off(id)?
+            std.sys.Stdio.eprintln("Connection $id is off.")
+        }
+        _ => ()
+    }
+}
+
+fn run_key_command(state: str, command: Command) -> u8
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let opened = try core.open_waiting(state, KEY_WAIT_MS)
+    let store = match move opened {
+        .Ok(found) => found
+        .Err(e) => {
+            std.sys.Stdio.eprintln("arivu: cannot open the memory file in $state: ${e.code()}")
+            return 1
+        }
+    }
+    defer core.close(move store)
+    try {
+        key_command(mut store, command)?
+        0u8
+    } catch {
+        core.Error.BadName => {
+            std.sys.Stdio.eprintln("arivu: a name is 1 to 60 visible characters.")
+            1u8
+        }
+        core.Error.NameTaken => {
+            std.sys.Stdio.eprintln("arivu: an active connection already has that name. Turn it off or choose another.")
+            1u8
+        }
+        core.Error.NotFound { id } => {
+            std.sys.Stdio.eprintln("arivu: there is no connection $id. See: arivu key list")
+            1u8
+        }
+        _ => {
+            std.sys.Stdio.eprintln("arivu: the key command failed.")
+            1u8
+        }
+    }
+}

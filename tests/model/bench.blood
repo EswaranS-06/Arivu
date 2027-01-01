@@ -1,0 +1,92 @@
+/// Load time, memory, time per memory-sized text and time to rank 10,000 vectors.
+/// Run from the repository root.
+namespace modelbench
+
+const MODEL: str = "state/model/arivu-embed-v1.bin"
+const VECTORS: u64 = 10000
+
+@derive(std.Json)
+struct Memory { id: str, title: str, body: str }
+
+fn ms(from: u64) -> f64 { (std.perf.now_ns() - from).to_f64() / 1000000.0 }
+
+/// The `VmRSS` and `VmHWM` lines of this process (Linux).
+fn memory_lines() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let status = std.sys.Fs.read_text("/proc/self/status")?
+    let lines = status.lines()
+    let out: str = ""
+    for i in 0..lines.len() {
+        if lines[i].starts_with("VmRSS") || lines[i].starts_with("VmHWM") { out.push("  ${lines[i]}\n") }
+    }
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        run()?
+        0u8
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("bench failed: is the model built? (tools/shrink_model.py)")
+            1u8
+        }
+    }
+}
+
+fn run() needs { std.sys.Fs, std.sys.Stdio } fails { search.ModelError, std.sys.IoError, std.Malformed, std.json.Bad } {
+    std.sys.Stdio.eprintln("before load:\n${memory_lines()?}")
+    let start = std.perf.now_ns()
+    let m = search.load(MODEL)?
+    std.sys.Stdio.eprintln("load: ${ms(start)} ms\nafter load:\n${memory_lines()?}")
+
+    let lines = std.sys.Fs.read_text("tests/samples/memories.jsonl")?.lines()
+    let texts: Vec<str> = []
+    let bytes: u64 = 0
+    for i in 0..lines.len() {
+        let memory = std.json.decode<Memory>(lines[i])?
+        let text = "${memory.title}\n\n${memory.body}"
+        bytes += text.len()
+        texts.push(text)
+    }
+
+    let rounds: u64 = 50
+    let flat: Vec<i8> = []
+    let floats: Vec<f32> = []
+    let slowest: f64 = 0.0
+    start = std.perf.now_ns()
+    for round in 0..rounds {
+        for i in 0..texts.len() {
+            let one = std.perf.now_ns()
+            let v = m.embed(texts[i]) ?? []
+            let took = ms(one)
+            if took > slowest { slowest = took }
+            if round == 0 {
+                let small = search.quantize(v)
+                for k in 0..small.len() {
+                    flat.push(small[k])
+                    floats.push(v[k])
+                }
+            }
+        }
+    }
+    let each = ms(start) * 1000.0 / (rounds * texts.len()).to_f64()
+    std.sys.Stdio.eprintln("embed: ${texts.len()} texts of ${bytes / texts.len()} bytes on average, $each us each, slowest $slowest ms")
+
+    // Repeat the real vectors up to 10,000.
+    let have = flat.len()
+    while flat.len() < VECTORS * search.DIM {
+        let k = flat.len() - have
+        flat.push(flat[k])
+        floats.push(floats[k])
+    }
+    let query = m.embed("where is the cumin in the kitchen?") ?? []
+    let small_query = search.quantize(query)
+    let checksum: u64 = 0
+    start = std.perf.now_ns()
+    for _ in 0..100 { checksum += search.top_k_i8(small_query, flat, 10)[0].index }
+    std.sys.Stdio.eprintln("rank 10,000 int8 vectors, top 10: ${ms(start) / 100.0} ms")
+    start = std.perf.now_ns()
+    for _ in 0..20 { checksum += search.top_k_f32(query, floats, 10)[0].index }
+    std.sys.Stdio.eprintln("rank 10,000 float vectors, top 10: ${ms(start) / 20.0} ms (check ${checksum})")
+    std.sys.Stdio.eprintln("at end:\n${memory_lines()?}")
+}

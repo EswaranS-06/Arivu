@@ -1,0 +1,31 @@
+/// Shared by the stories: a temporary state folder, the owner, and error codes.
+namespace core_tests
+
+fn owner() -> core.Actor { core.Actor.Owner }
+
+fn connection() -> core.Actor { core.Actor.Connection { id: 7, name: "Claude" } }
+
+fn temp_dir() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let made = std.r#test.TempDir.with_prefix("arivu")?
+    std.r#test.TempDir.keep(move made)
+}
+
+fn drop_dir(path: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove_tree(path) ?? ()
+}
+
+fn code_of<T>(result: Result<T, core.Error>) -> str {
+    match result {
+        .Ok(_) => "ok"
+        .Err(e) => e.code()
+    }
+}
+
+/// The version a caller holds after a change.
+fn at(w: core.Written) -> core.Ref { core.Ref { id: w.id, version: w.version } }
+
+fn titles_of(entries: Vec<core.Entry>) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in entries { out.push(e.title.clone()) }
+    out
+}

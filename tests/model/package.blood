@@ -1,0 +1,10 @@
+/// Timings of the search package on the real model: `blood run --release modelbench.main`.
+Package {
+    name: "modelbench"
+    src: "."
+    entry: "modelbench.main"
+    caps: [.Fs, .Stdio]
+    deps: [
+        Dep { name: "search", caps: [.Fs] }
+    ]
+}

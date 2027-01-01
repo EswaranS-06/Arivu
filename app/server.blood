@@ -1,0 +1,266 @@
+/// The web side: `/healthz` and `/mcp`.
+///
+/// The head of a request is judged before its body is read, so only a caller
+/// with a working key can make Arivu buffer or parse anything.
+namespace app
+
+const VERSION: str = "0.1.0"
+const ROUTE_HEALTH: u32 = 1
+const ROUTE_MCP_POST: u32 = 2
+const ROUTE_MCP_GET: u32 = 3
+const ROUTE_MCP_DELETE: u32 = 4
+/// A 1 MB text with every byte escaped as `\u00XX` is 6 MB.
+const MAX_BODY: u64 = 8388608
+const CALLS_PER_MINUTE: u64 = 300
+/// Below the usual limit of 1024 open files for a process. A silent or
+/// half-sent connection costs about 20 KB at most.
+const MAX_CONNS: u64 = 1000
+
+@derive(std.Json)
+struct Health { ok: bool, version: str }
+
+@derive(std.Json)
+struct ProblemText { code: i64, message: str }
+
+/// The shape of a JSON-RPC error: some AI apps show the message only then.
+@derive(std.Json)
+struct Problem { jsonrpc: str, id: Option<i64>, error: ProblemText }
+
+/// Everything requests share. The one thread takes them one at a time.
+struct Hub {
+    store: core.Store,
+    /// One MCP server per permission, because each lists different tools.
+    change: mcp.http.Server,
+    read_only: mcp.http.Server,
+    limits: Map<i64, ratelimit.Limiter>,
+}
+
+fn mcp_server(permission: core.Permission) -> mcp.http.Server fails { mcp.Error, mcp.http.Error } {
+    let session = mcp.Session.Config.new("arivu", VERSION.clone())
+    session.instructions = .Some(mcp_tools.INSTRUCTIONS.clone())
+    let config = mcp.http.Server.Config {
+        session,
+        // Requests with an `Origin` are refused before they get here, and the
+        // server is reached by several names, so the package's checks are off.
+        origin: .AllowAny,
+        require_standard_headers: .IfPresent,
+        max_message_bytes: MAX_BODY,
+    }
+    mcp.http.Server.new(move config, mcp_tools.catalog(permission)?)?
+}
+
+fn new_hub(move store: core.Store, move change: mcp.http.Server, move read_only: mcp.http.Server) -> Hub {
+    Hub { store, change, read_only, limits: Map.new() }
+}
+
+fn problem(status: u16, message: str) -> http.Response {
+    http.Response.json(status, Problem { jsonrpc: "2.0", id: .None, error: ProblemText { code: -32001, message: message.clone() } })
+}
+
+/// The same for a missing, wrong and turned-off key, so a caller learns nothing.
+fn unauthorised() -> http.Response {
+    problem(401, "A valid key is needed: Authorization: Bearer KEY.").with_added_header("WWW-Authenticate", "Bearer")
+}
+
+fn unavailable(code: str) -> http.Response needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("event=database_error code=$code")
+    problem(503, "Arivu cannot read its memory file just now. Try again.")
+}
+
+fn authenticate(mut hub: Hub, header: Option<str>) -> Option<core.Connection>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { core.Error }
+{
+    let .Some(value) = header else { return .None }
+    let .Some(key) = auth.bearer_key(value) else { return .None }
+    hub.store.connection_for(auth.fingerprint(key))?
+}
+
+/// Counts one call. A `.Some` answer is the number of seconds to wait.
+fn over_limit(mut hub: Hub, connection: i64, now_ns: u64) -> Option<u64> {
+    let config = ratelimit.Config { rate: ratelimit.Rate.per_minute(CALLS_PER_MINUTE), burst: CALLS_PER_MINUTE }
+    let limiter = hub.limits.remove(connection) ?? ratelimit.Limiter.new(config)
+    let decision = limiter.check(now_ns)
+    hub.limits.insert(connection, move limiter)
+    match decision {
+        .Allowed => .None
+        .Denied { retry_after_ns } => .Some(retry_after_ns / 1000000000 + 1)
+        .ExceedsBurst => .Some(60)
+    }
+}
+
+/// Why a `/mcp` request is refused before its body is read, if it is.
+fn refusal_for(mut hub: Hub, req: http.Request) -> Option<http.Response>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    // No browser page uses this, so an `Origin` can only be a page that should not.
+    if req.header("origin").is_some() { return .Some(problem(403, "Requests from web pages are not accepted.")) }
+    let found = try { authenticate(mut hub, req.header("authorization"))? } catch {
+        e => return .Some(unavailable(e.code()))
+    }
+    let .Some(connection) = found else { return .Some(unauthorised()) }
+    if over_limit(mut hub, connection.id, std.sys.Clock.now()) is .Some(wait) {
+        std.sys.Stdio.eprintln("event=rate_limited connection=${connection.id}")
+        let reply = problem(429, "Too many calls: the limit is $CALLS_PER_MINUTE a minute. Wait $wait seconds and try again.")
+        return .Some(reply.with_added_header("Retry-After", "$wait"))
+    }
+    if req.route_id() != ROUTE_MCP_POST {
+        return .Some(problem(405, "Use POST.").with_added_header("Allow", "POST"))
+    }
+    .None
+}
+
+/// A lost server restart must not break a client that still holds a session id,
+/// so each request gets a fresh session of that id and it is dropped afterwards.
+fn open_session(mut server: mcp.http.Server, id: str, version: str)
+    needs { std.sys.Clock }
+    fails { mcp.http.Error }
+{
+    let known = if version == "2025-11-25" { "2025-11-25" } else { "2025-06-18" }
+    let headers: Vec<mcp.http.Header> = [
+        mcp.http.Header { name: "Content-Type", value: "application/json" },
+        mcp.http.Header { name: "Accept", value: "application/json, text/event-stream" },
+    ]
+    let start = "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"$known\",\"capabilities\":{},\"clientInfo\":{\"name\":\"arivu\",\"version\":\"0\"}}}"
+    let request = mcp.http.Request { method: .Post, headers, body: std.bytes.of_str(start) }
+    let _ = server.handle(request, std.sys.Clock.now(), .Some(id.clone()))?
+}
+
+fn answer_event(mut store: core.Store, mut server: mcp.http.Server, caller: mcp_tools.Caller, stream: u64, move event: mcp.Event)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    match move event {
+        .CallTool(call) => {
+            if !mcp_tools.known(call.name) {
+                let _ = server.reply_error(stream, jsonrpc.RpcError.invalid_params("Unknown tool"))
+                return
+            }
+            let id = caller.id
+            let answer = mcp_tools.call(mut store, caller, call.name, call.arguments_raw)
+            // Never the tool's arguments or reply: only which key and why.
+            if answer.code is .Some(code) { std.sys.Stdio.eprintln("event=tool_refused connection=$id code=$code") }
+            let _ = server.reply_tool(stream, answer.result.clone())
+        }
+        .GetPrompt(get) => {
+            match mcp_tools.prompt(get.name) {
+                .Some(result) => { let _ = server.reply_prompt(stream, move result) }
+                .None => { let _ = server.reply_error(stream, jsonrpc.RpcError.invalid_params("Unknown prompt")) }
+            }
+        }
+        _ => {
+            let _ = server.reply_error(stream, jsonrpc.RpcError.method_not_found_name("this method"))
+        }
+    }
+}
+
+fn failed(connection: i64) -> http.Response needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("event=mcp_error connection=$connection")
+    problem(500, "Arivu could not handle that request.")
+}
+
+fn serve_in(mut store: core.Store, mut server: mcp.http.Server, caller: mcp_tools.Caller, req: http.Request) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let connection = caller.id
+    let sent = req.header("mcp-session-id")
+    try {
+        if sent is .Some(id) && mcp.http.is_valid_session_id(id) {
+            open_session(mut server, id, req.header("mcp-protocol-version") ?? "")?
+        }
+        let outcome = server.handle_http(req)?
+        let session = outcome.session_id.clone()
+        let mcp.http.Outcome { response, event, stream_id, .. } = move outcome
+        if event is .Some(_) && stream_id is .Some(stream) {
+            if event is .Some(found) { answer_event(mut store, mut server, caller, stream, move found) }
+        }
+        let reply = server.finish_http_response(move response)
+        if sent is .Some(id) { let _ = server.close_session(id) }
+        if session is .Some(id) { let _ = server.close_session(id) }
+        reply
+    } catch {
+        mcp.http.Error { .. } => failed(connection)
+        std.os.Errno { .. } => failed(connection)
+    }
+}
+
+fn serve_mcp(mut hub: Hub, req: http.Request) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    // Asked again here: the key may have been turned off while the body arrived.
+    let found = try { authenticate(mut hub, req.header("authorization"))? } catch {
+        e => return unavailable(e.code())
+    }
+    let .Some(connection) = found else { return unauthorised() }
+    // Only the "last used" time: a failure to save it must not fail the call.
+    try { hub.store.connection_used(connection)? } catch {
+        e => std.sys.Stdio.eprintln("event=last_used_not_saved connection=${connection.id} code=${e.code()}")
+    }
+    let caller = mcp_tools.Caller { id: connection.id, name: connection.name.clone(), permission: connection.permission }
+    match connection.permission {
+        .Change => serve_in(mut hub.store, mut hub.change, caller, req)
+        .ReadOnly => serve_in(mut hub.store, mut hub.read_only, caller, req)
+    }
+}
+
+/// Plain HTTP only: Cloudflare handles `https`.
+layer App.Arivu(hub: view std.sync.Shared<std.sync.Mutex<Hub>>): http.App, http.HeadGate
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/healthz", ROUTE_HEALTH)?
+        b.add(.Post, "/mcp", ROUTE_MCP_POST)?
+        b.add(.Get, "/mcp", ROUTE_MCP_GET)?
+        b.add(.Delete, "/mcp", ROUTE_MCP_DELETE)?
+    }
+
+    fn check_head(req: http.Request) -> http.HeadVerdict {
+        // Unknown paths are answered at once, without reading a body.
+        if http.unmatched_response(req) is .Some(answer) { return .Reply(move answer) }
+        if req.route_id() == ROUTE_HEALTH {
+            if req.head.chunked || req.head.content_length > 0 {
+                return .Reply(problem(413, "The health check takes no body."))
+            }
+        } else {
+            let refused = std.sync.Shared.with_mutex(hub) { mut h => refusal_for(mut h, req) }
+            if refused is .Some(answer) { return .Reply(move answer) }
+        }
+        http.HeadVerdict.for_head(req.head)
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        if req.route_id() == ROUTE_HEALTH {
+            return http.Response.json(200, Health { ok: true, version: VERSION.clone() })
+        }
+        std.sync.Shared.with_mutex(hub) { mut h => serve_mcp(mut h, req) }
+    }
+}
+
+fn close_hub(move hub: std.sync.Shared<std.sync.Mutex<Hub>>) needs { std.sys.Fs } {
+    std.sync.Shared.release_mutex_with(move hub) { move value =>
+        let Hub { store, .. } = move value
+        core.close(move store)
+    }
+}
+
+fn serve_options() -> http.ServeOptions {
+    http.ServeOptions {
+        config: http.Config {
+            max_body: MAX_BODY,
+            max_head: 16384,
+            max_headers: 64,
+            // A whole request must arrive within 15 seconds, so a stranger
+            // cannot hold a connection longer. The package has one such time
+            // for all connections, those with a key too.
+            idle_ms: 15000,
+            // Every answer closes its connection: no health check, refusal or
+            // `OPTIONS *` can be repeated to keep one open.
+            max_requests: 1,
+            // The answer must be read in 30 seconds. One slow client never
+            // blocks others.
+            write_ms: 30000,
+            linger_ms: 1000,
+        },
+        max_conns: MAX_CONNS,
+    }
+}

@@ -1,0 +1,99 @@
+namespace core
+
+test "connections: a key's fingerprint finds its connection until it is turned off" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let server = open(dir)?
+        defer close(move server)
+        let command = open(dir)?
+        defer close(move command)
+        let id = command.connection_add("Laptop", "f1", .Change)?
+        let other = command.connection_add("Reader", "f2", .ReadOnly)?
+        let seen = server.connection_for("f1")?
+        let .Some(c) = seen else { assert false; return }
+        assert c.id == id && c.name == "Laptop" && c.permission == Permission.Change && c.used.is_none()
+        assert server.connection_for("nothing")?.is_none()
+        // Another handle on the same file turns it off: the next look-up sees it.
+        command.connection_off(id)?
+        assert server.connection_for("f1")?.is_none()
+        assert server.connection_for("f2")?.is_some()
+        command.connection_off(id)?
+        let all = server.connections()?
+        assert all.len() == 2 && all[0].off.is_some() && all[1].id == other && all[1].permission == Permission.ReadOnly
+        assert code_of(try command.connection_off(99)) == "not_found"
+    }
+}
+
+test "connections: a name is 1 to 60 visible characters and unique among active ones" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        let long = ""
+        for i in 0..60 { long.push("அ") }
+        let first = s.connection_add(long, "a", .Change)?
+        long.push("x")
+        let bad: Vec<str> = ["", "   ", long.clone(), "two\nlines", "bell\u{7}", "zero\u{200B}width", "\u{200D}"]
+        for i in 0..bad.len() {
+            assert code_of(try s.connection_add(bad[i], "b$i", .Change)) == "bad_name"
+        }
+        let _ = s.connection_add("  Claude  ", "c", .Change)?
+        assert code_of(try s.connection_add("CLAUDE", "d", .Change)) == "name_taken"
+        s.connection_off(2)?
+        let again = s.connection_add("claude", "e", .Change)?
+        assert again > first
+        let all = s.connections()?
+        assert all[1].name == "Claude"
+    }
+}
+
+test "connections: last used is written at most once a minute" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        let _ = s.connection_add("A", "f", .Change)?
+        let now = std.sys.Clock.wall().ns
+        let fresh = s.connection_for("f")?
+        let .Some(c) = fresh else { assert false; return }
+        s.connection_used(c)?
+        let after = s.connection_for("f")?
+        let .Some(c) = after else { assert false; return }
+        assert c.used.is_some()
+        raw(dir, "UPDATE connection SET used = ${now - 30000000000}")?
+        let half = s.connection_for("f")?
+        let .Some(c) = half else { assert false; return }
+        s.connection_used(c)?
+        assert scalar(mut s.db, "SELECT used FROM connection", [])? == .Some(now - 30000000000)
+        raw(dir, "UPDATE connection SET used = ${now - 61000000000}")?
+        let old = s.connection_for("f")?
+        let .Some(c) = old else { assert false; return }
+        s.connection_used(c)?
+        assert (scalar(mut s.db, "SELECT used FROM connection", [])? ?? 0) >= now
+    }
+}
+
+test "connections: a version 1 file gains the table and keeps its memories" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        {
+            let path = std.path.join(dir, DB_NAME)
+            private_file(dir, path)?
+            let db = connect(path)?
+            defer bsqlite.Database.close(move db)
+            let all = migrations()
+            let old: Vec<Vec<str>> = [all[0].clone()]
+            migrate(mut db, old)?
+            run(mut db, "INSERT INTO memory (title, fold, text, version, origin, created, updated) VALUES ('Old', 'old', 'kept', 1, 1, 1, 1)")?
+        }
+        let s = open(dir)?
+        defer close(move s)
+        assert schema_version(mut s.db)? == 2
+        assert s.find("Old")?.is_some()
+        let _ = s.connection_add("A", "f", .Change)?
+    }
+}

@@ -1,0 +1,346 @@
+/// Pure text changes. Each keeps every byte outside its target; the only bytes
+/// ever added besides the caller's are the line breaks needed to keep lines apart.
+namespace core
+
+fn ends_line(s: str) -> bool { s.is_empty() || s.byte(s.len() - 1) == '\n' }
+
+/// Replaces the one place where `old` occurs. Overlapping places count.
+fn replace_once(text: str, old: str, new: str) -> str fails { Error } {
+    if old.is_empty() { fail Error.MatchEmpty }
+    let first = try { text.find(old)? } catch { NotFound { .. } => fail Error.MatchNone }
+    // Stop at the second place: counting them all is quadratic on repetitive text.
+    let next = first + 1
+    while next < text.len() && !text.is_char_boundary(next) { next += 1 }
+    let again = try { text.find_from(old, next)? } catch { NotFound { .. } => text.len() }
+    if again < text.len() { fail Error.MatchMany }
+    let out = text[0..first].clone()
+    out.push(new)
+    out.push(text[first + old.len()..text.len()])
+    out
+}
+
+/// The body of a section, as `(start, end)`. It ends at the next heading of the
+/// same or a higher level.
+fn section_end(doc: Doc, index: u64, len: u64) -> u64 {
+    for i in index + 1..doc.headings.len() {
+        if doc.headings[i].level <= doc.headings[index].level { return doc.headings[i].start }
+    }
+    len
+}
+
+/// Which heading in `doc` is the one named.
+fn section_index(doc: Doc, heading: str) -> u64 fails { Error } {
+    let wanted = fold_title(trim_space(heading))
+    let count: u64 = 0
+    let at: u64 = 0
+    for i in 0..doc.headings.len() {
+        if fold_title(doc.headings[i].name) == wanted {
+            at = i
+            count += 1
+        }
+    }
+    if count == 0 { fail Error.SectionNone }
+    if count > 1 { fail Error.SectionMany { count } }
+    at
+}
+
+fn find_section(text: str, heading: str) -> (u64, u64) fails { Error } {
+    let doc = scan(text)
+    let at = section_index(doc, heading)?
+    (doc.headings[at].body, section_end(doc, at, text.len()))
+}
+
+fn same_heading(a: Doc, i: u64, b: Doc, j: u64) -> bool {
+    a.headings[i].level == b.headings[j].level && a.headings[i].name == b.headings[j].name
+}
+
+fn headings_from(doc: Doc, at: u64) -> u64 {
+    let count: u64 = 0
+    for i in 0..doc.headings.len() {
+        if doc.headings[i].start >= at { count += 1 }
+    }
+    count
+}
+
+/// Whether the last `count` headings of both are the same.
+fn same_last(a: Doc, b: Doc, count: u64) -> bool {
+    if count > a.headings.len() || count > b.headings.len() { return false }
+    for i in 0..count {
+        if !same_heading(a, a.headings.len() - 1 - i, b, b.headings.len() - 1 - i) { return false }
+    }
+    true
+}
+
+fn without_breaks(s: str) -> str {
+    let end = s.len()
+    while end > 0 && (s.byte(end - 1) == '\n' || s.byte(end - 1) == '\r') { end -= 1 }
+    s[0..end].clone()
+}
+
+/// Puts one more blank line in front of `tail`, so nothing joins its heading.
+fn set_apart(head: str, tail: str) -> str {
+    let out = ""
+    out.push(head)
+    if !ends_line(out) { out.push("\n") }
+    out.push("\n")
+    out.push(tail)
+    out
+}
+
+/// Whether section `index` of `out` reads back as `body`, with every heading
+/// before and after it as it was.
+fn section_intact(old: Doc, index: u64, old_end: u64, out: str, body: str) -> bool {
+    let new = scan(out)
+    if index >= new.headings.len() { return false }
+    for i in 0..index + 1 {
+        if !same_heading(old, i, new, i) { return false }
+    }
+    let end = section_end(new, index, out.len())
+    if without_breaks(out[new.headings[index].body..end]) != without_breaks(body) { return false }
+    let after = headings_from(old, old_end)
+    headings_from(new, end) == after && same_last(old, new, after)
+}
+
+/// The line breaks at the end of `s`.
+fn trailing_breaks(s: str) -> str {
+    let from = s.len()
+    while from > 0 && (s.byte(from - 1) == '\n' || s.byte(from - 1) == '\r') { from -= 1 }
+    s[from..s.len()].clone()
+}
+
+/// Replaces the body of a section. A new body without a final line break keeps
+/// the old body's blank lines. A body that would swallow or cut short a section
+/// is refused.
+fn replace_section(text: str, heading: str, body: str) -> str fails { Error } {
+    let doc = scan(text)
+    let index = section_index(doc, heading)?
+    let from = doc.headings[index].body
+    let to = section_end(doc, index, text.len())
+    let head = text[0..from]
+    let tail = text[to..text.len()]
+    let front = head.clone()
+    if !body.is_empty() && !ends_line(head) { front.push("\n") }
+    front.push(body)
+    if !body.is_empty() && !ends_line(body) {
+        let breaks = trailing_breaks(text[from..to])
+        if breaks.is_empty() && !tail.is_empty() { front.push("\n") } else { front.push(breaks) }
+    }
+    let out = front.clone()
+    out.push(tail)
+    if section_intact(doc, index, to, out, body) { return out }
+    // An underlined heading needs a blank line above it.
+    let apart = set_apart(front, tail)
+    if !tail.is_empty() && section_intact(doc, index, to, apart, body) { return apart }
+    fail Error.SectionBroken
+}
+
+fn append_end(text: str, added: str) -> str {
+    if added.is_empty() { return text.clone() }
+    let out = text.clone()
+    if !ends_line(out) { out.push("\n") }
+    out.push(added)
+    out
+}
+
+/// Where to add to `text[from..to]`: after its last line with words.
+fn insert_point(text: str, from: u64, to: u64) -> u64 {
+    let last = to
+    while last > from {
+        let c = text.byte(last - 1)
+        if c != ' ' && c != '\t' && c != '\r' && c != '\n' { break }
+        last -= 1
+    }
+    if last == from { return from }
+    let at = last
+    while at < to && text.byte(at) != '\n' { at += 1 }
+    if at < to { at + 1 } else { at }
+}
+
+/// `head`, then `added` on its own lines. `tail_follows` ends the last one.
+fn with_added(head: str, added: str, tail_follows: bool) -> str {
+    let out = ""
+    out.push(head)
+    if !ends_line(out) { out.push("\n") }
+    out.push(added)
+    if tail_follows && !ends_line(added) { out.push("\n") }
+    out
+}
+
+/// Puts `added` after the last line with words in `text[from..to]`.
+fn insert_in(text: str, from: u64, to: u64, added: str) -> str {
+    if added.is_empty() { return text.clone() }
+    let at = insert_point(text, from, to)
+    let tail = text[at..text.len()]
+    let out = with_added(text[0..at], added, !tail.is_empty())
+    out.push(tail)
+    out
+}
+
+/// Whether every heading of `old` is still in `out`, before or after `at`.
+fn headings_kept(old: Doc, out: str, at: u64) -> bool {
+    let new = scan(out)
+    let after = headings_from(old, at)
+    let before = old.headings.len() - after
+    if new.headings.len() < old.headings.len() { return false }
+    for i in 0..before {
+        if !same_heading(old, i, new, i) { return false }
+    }
+    same_last(old, new, after)
+}
+
+fn append_section(text: str, heading: str, added: str) -> str fails { Error } {
+    let doc = scan(text)
+    let index = section_index(doc, heading)?
+    if added.is_empty() { return text.clone() }
+    let from = doc.headings[index].body
+    let to = section_end(doc, index, text.len())
+    let at = insert_point(text, from, to)
+    let out = insert_in(text, from, to, added)
+    if headings_kept(doc, out, at) { return out }
+    let tail = text[to..text.len()]
+    let front = with_added(text[0..at], added, true)
+    front.push(text[at..to])
+    let apart = set_apart(front, tail)
+    if !tail.is_empty() && headings_kept(doc, apart, at) { return apart }
+    fail Error.SectionBroken
+}
+
+/// The body start of the last "Related" heading, if its section reaches the end.
+fn related_body(text: str, doc: Doc) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..doc.headings.len() {
+        if fold_title(doc.headings[i].name) == "related" {
+            found = if section_end(doc, i, text.len()) == text.len() {
+                Option.Some(doc.headings[i].body)
+            } else {
+                Option.None
+            }
+        }
+    }
+    found
+}
+
+fn count_links(doc: Doc, fold: str, from: u64) -> u64 {
+    let count: u64 = 0
+    for link in doc.links {
+        if link.open >= from && fold_title(link.written) == fold { count += 1 }
+    }
+    count
+}
+
+/// Adds `- [[title]]` to the "Related" section at the end, creating it if needed.
+fn add_related(text: str, title: str) -> str fails { Error } {
+    let doc = scan(text)
+    let fold = fold_title(title)
+    let line = "- [[$title]]\n"
+    let out = match related_body(text, doc) {
+        .Some(body) => {
+            if count_links(doc, fold, body) > 0 { fail Error.AlreadyLinked }
+            insert_in(text, body, text.len(), line)
+        }
+        .None => {
+            let out = text.clone()
+            if !out.is_empty() {
+                if !ends_line(out) { out.push("\n") }
+                if !out.ends_with("\n\n") && !out.ends_with("\n\r\n") { out.push("\n") }
+            }
+            out.push("## Related\n\n")
+            out.push(line)
+            out
+        }
+    }
+    if count_links(scan(out), fold, 0) != count_links(doc, fold, 0) + 1 { fail Error.LinkNotAdded }
+    out
+}
+
+/// The whole line to drop when it holds nothing but a list marker and this link.
+/// Looks only at what touches the link, so a long line of links stays quick.
+fn bare_line(text: str, link: LinkSpan) -> Option<(u64, u64)> {
+    let from = link.open
+    let marker = false
+    while from > 0 && text.byte(from - 1) != '\n' {
+        let c = text.byte(from - 1)
+        if !marker && (c == '-' || c == '*' || c == '+') {
+            marker = true
+        } else if c != ' ' && c != '\t' {
+            return .None
+        }
+        from -= 1
+    }
+    let to = link.close
+    while to < text.len() && text.byte(to) != '\n' {
+        let c = text.byte(to)
+        if c != ' ' && c != '\t' && c != '\r' { return .None }
+        to += 1
+    }
+    .Some((from, if to < text.len() { to + 1 } else { to }))
+}
+
+/// Removes links to `title` from the "Related" section at the end, and nowhere
+/// else. A line with other words keeps them.
+fn remove_related(text: str, title: str) -> str fails { Error } {
+    let doc = scan(text)
+    let fold = fold_title(title)
+    let .Some(body) = related_body(text, doc) else { fail Error.NotRelated }
+    let out = ""
+    let kept: u64 = 0
+    let removed = false
+    for link in doc.links {
+        if link.open < body || fold_title(link.written) != fold { continue }
+        let (from, to) = bare_line(text, link) ?? (link.open, link.close)
+        if from >= kept {
+            out.push(text[kept..from])
+            kept = to
+        }
+        removed = true
+    }
+    if !removed { fail Error.NotRelated }
+    out.push(text[kept..text.len()])
+    out
+}
+
+fn listed(sorted: [str], wanted: str) -> bool {
+    let low: u64 = 0
+    let high = sorted.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        match sorted[middle].cmp(wanted) {
+            .Less => low = middle + 1
+            .Greater => high = middle
+            .Equal => return true
+        }
+    }
+    false
+}
+
+/// Points every link whose folded title is in `old` at `new_title`, keeping
+/// labels and headings. `.None` if the result would not hold the same number of
+/// links with the intended titles.
+fn rewrite_links(text: str, old: [str], new_title: str) -> Option<str> {
+    if old.is_empty() { return .Some(text.clone()) }
+    let sorted: Vec<str> = []
+    for i in 0..old.len() { sorted.push(old[i].clone()) }
+    sorted.sort()
+    let new_fold = fold_title(new_title)
+    let intended: Vec<str> = []
+    let out = ""
+    let kept: u64 = 0
+    for link in scan(text).links {
+        let fold = fold_title(link.written)
+        if listed(sorted.view_of(), fold) {
+            out.push(text[kept..link.start])
+            out.push(new_title)
+            kept = link.end
+            intended.push(new_fold.clone())
+        } else {
+            intended.push(fold)
+        }
+    }
+    out.push(text[kept..text.len()])
+    let links = scan(out).links
+    if links.len() != intended.len() { return .None }
+    for i in 0..links.len() {
+        if fold_title(links[i].written) != intended[i] { return .None }
+    }
+    .Some(out)
+}

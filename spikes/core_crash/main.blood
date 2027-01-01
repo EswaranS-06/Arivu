@@ -1,0 +1,254 @@
+/// Random memory operations for `run_crash.py`, which kills it with `kill -9`.
+///
+/// `core_crash work STATE SEED` writes one line per event straight to stdout:
+///   `B`                              an operation is about to run
+///   `OK change id:version:sum ...`   it returned success (the acknowledgement)
+///   `E code`                         it was refused
+/// `core_crash bench STATE COUNT` times COUNT creates and then COUNT updates.
+/// `core_crash limit STATE AFTER` is driven by `run_limit.py`, which caps the
+/// file size so writes fail, then lifts the cap. It writes `OK i` or `ERR i code`
+/// for each create, all on one `Store`, until AFTER creates succeed after a failure.
+namespace core_crash
+
+const TITLES: u64 = 40
+
+@derive(Copy)
+struct Dice { state: u64 }
+
+/// A repeatable number below `n` (`n` > 0).
+fn Dice.roll(mut d: Dice, n: u64) -> u64 {
+    d.state = d.state * 48271 % 2147483647
+    d.state % n
+}
+
+fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = line.clone()
+    out.push("\n")
+    std.sys.Stdio.write_out(out)?
+}
+
+/// The same checksum `run_crash.py` computes.
+fn checksum(text: str) -> u64 {
+    let h: u64 = 0
+    for i in 0..text.len() {
+        h = (h * 131 + text.byte(i).to_u64()) % 1000000007
+    }
+    h
+}
+
+fn random_title(mut d: Dice) -> str { "T${d.roll(TITLES)}" }
+
+/// Words and links, no code: the checker reads links with one pattern.
+fn random_text(mut d: Dice) -> str {
+    let out = ""
+    let pieces = 3 + d.roll(20)
+    for _ in 0..pieces {
+        match d.roll(8) {
+            0 => out.push("[[T${d.roll(TITLES)}]] ")
+            1 => out.push("[[t${d.roll(TITLES)}|label]] ")
+            2 => out.push("\n## H\n")
+            3 => out.push("தமிழ் ")
+            4 => out.push("\r\n- item\n")
+            _ => out.push("word ")
+        }
+    }
+    // Now and then a large one, so a save spans many pages.
+    if d.roll(40) == 0 {
+        for i in 0..6000u64 { out.push(" w${i % 97}") }
+    }
+    out
+}
+
+fn pick(mut d: Dice, entries: [core.Entry]) -> Option<core.Ref> {
+    if entries.is_empty() { return .None }
+    let i = d.roll(entries.len())
+    .Some(core.Ref { id: entries[i].id, version: entries[i].version })
+}
+
+/// One random call. Returns `false` when there was nothing to act on.
+fn step(mut s: core.Store, mut d: Dice)
+    -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { core.Error }
+{
+    let me: core.Actor = .Owner
+    let live = s.list(core.Page { limit: 200 })?
+    let op = d.roll(20)
+    if op <= 2 || live.len() < 4 {
+        let _ = s.create(me, random_title(mut d), random_text(mut d))?
+        return true
+    }
+    if op == 3 {
+        let changes = s.changes(core.Page { limit: 4 })?
+        if changes.is_empty() { return false }
+        let _ = s.undo(me, changes[d.roll(changes.len())].id)?
+        return true
+    }
+    if op == 4 || op == 5 {
+        let trash = s.list_trash(core.Page { limit: 200 })?
+        let .Some(gone) = pick(mut d, trash.view_of()) else { return false }
+        if op == 5 && d.roll(40) == 0 {
+            if d.roll(8) == 0 {
+                let _ = s.empty_trash(me)?
+            } else {
+                let _ = s.purge(me, gone.id)?
+            }
+        } else {
+            let _ = s.restore(me, gone.id, .Some(random_title(mut d)))?
+        }
+        return true
+    }
+    let .Some(one) = pick(mut d, live.view_of()) else { return false }
+    match op {
+        6 | 7 => { let _ = s.update(me, one, .None, .Some(random_text(mut d)))? }
+        8 => { let _ = s.alter(me, one, "word ", random_text(mut d))? }
+        9 => { let _ = s.append(me, one.id, .None, random_text(mut d))? }
+        10 => { let _ = s.link_add(me, one.id, .None, random_title(mut d))? }
+        11 => { let _ = s.link_remove(me, one, random_title(mut d))? }
+        12 | 13 | 14 => { let _ = s.rename(me, one, random_title(mut d))? }
+        15 | 16 => {
+            let .Some(two) = pick(mut d, live.view_of()) else { return false }
+            let _ = s.merge(me, one, [two], random_title(mut d), random_text(mut d))?
+        }
+        _ => { let _ = s.remove(me, one)? }
+    }
+    true
+}
+
+/// The newest change with what it wrote, read back from the store.
+fn acknowledgement(mut s: core.Store)
+    -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { core.Error }
+{
+    let changes = s.changes(core.Page { limit: 1 })?
+    let .Some(change) = changes.get_view(0) else { fail core.Error.Corrupt }
+    let line = "OK ${change.id}"
+    for m in change.memories {
+        let version = s.read_version(m.id, m.version)?
+        let stored = version.info.title.clone()
+        stored.push("\n")
+        stored.push(version.text)
+        line.push(" ${m.id}:${m.version}:${checksum(stored)}")
+    }
+    line
+}
+
+fn work(mut s: core.Store, seed: u64)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { core.Error, std.sys.IoError }
+{
+    let d = Dice { state: seed % 2147483646 + 1 }
+    say("READY")?
+    loop {
+        say("B")?
+        let ran = try { step(mut s, mut d)? }
+        match ran {
+            .Ok(done) => {
+                if done {
+                    say(acknowledgement(mut s)?)?
+                }
+            }
+            .Err(e) => {
+                let code = e.code()
+                say("E $code")?
+                if code == "database" || code == "corrupt" || code == "storage" { fail e }
+            }
+        }
+    }
+}
+
+fn report(name: str, count: u64, nanos: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    say("$name: $count calls, ${nanos / count / 1000} us each")?
+}
+
+fn bench(mut s: core.Store, count: u64)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { core.Error, std.sys.IoError }
+{
+    let body = "[[note 1]] [[note 2]] "
+    while body.len() < 680 { body.push("word ") }
+    let made: Vec<core.Written> = []
+    let tenth = std.num.max(count / 10, 1u64)
+    let batch = std.time.Timer.start()
+    for i in 0..count {
+        made.push(s.create(.Owner, "note $i", body)?)
+        if (i + 1) % tenth == 0 {
+            report("create, up to ${i + 1} memories", tenth, batch.elapsed_ns())?
+            batch = std.time.Timer.start()
+        }
+    }
+    let changed = body.clone()
+    changed.push("again")
+    let timer = std.time.Timer.start()
+    for i in 0..tenth {
+        let _ = s.update(.Owner, core.Ref { id: made[i].id, version: 1 }, .None, .Some(changed.clone()))?
+    }
+    report("update with $count memories", tenth, timer.elapsed_ns())?
+    // note 1 is linked from every memory: the worst case for a rename.
+    let timer = std.time.Timer.start()
+    let _ = s.rename(.Owner, core.Ref { id: made[1].id, version: made[1].version + 1 }, "note one")?
+    report("rename rewriting $count memories", 1, timer.elapsed_ns())?
+}
+
+fn limit(mut s: core.Store, after: u64)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    let filler = " "
+    while filler.len() < 200000 { filler.push("filler ") }
+    let failures: u64 = 0
+    let recovered: u64 = 0
+    say("READY")?
+    for i in 0..3000u64 {
+        let body = "mark$i;"
+        body.push(filler)
+        let made = try s.create(.Owner, "n $i", body)
+        match made {
+            .Ok(_) => {
+                say("OK $i")?
+                if failures > 0 { recovered += 1 }
+                if recovered >= after { break }
+            }
+            .Err(e) => {
+                say("ERR $i ${e.code()}")?
+                failures += 1
+                recovered = 0
+                std.sys.Clock.sleep(std.time.millis(20))
+            }
+        }
+    }
+    say("DONE")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 3 {
+            std.sys.Stdio.eprintln("usage: core_crash work STATE SEED | bench STATE COUNT | limit STATE AFTER")
+            return 2
+        }
+        try {
+            let number = std.num.parse_u64(args[2]) ?? 1
+            let s = core.open(args[1])?
+            defer core.close(move s)
+            if args[0] == "bench" {
+                bench(mut s, std.num.max(number, 2u64))?
+            } else if args[0] == "limit" {
+                limit(mut s, number)?
+            } else {
+                work(mut s, number)?
+            }
+            0u8
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("core_crash: ${std.text.show(kind)}")
+                1u8
+            }
+            e => {
+                std.sys.Stdio.eprintln("core_crash: ${e.code()}")
+                1u8
+            }
+        }
+    }
+}

@@ -1,0 +1,119 @@
+/// Vectors: a text's vector, closeness, and the nearest of a flat list.
+///
+/// A flat list holds its vectors one after another, `DIM` numbers each.
+namespace search
+
+/// `DIM` numbers of length 1, or `.None` for a text with no known word (empty,
+/// blank, or only unknown words).
+pub fn Model.embed(m: Model, text: str) -> Option<Vec<f32>> {
+    let ids = m.token_ids(text)
+    let d: [u8] = m.data
+    let sum: Vec<f32> = Vec.filled(DIM, 0.0f32)
+    for i in 0..ids.len() {
+        let id = ids[i].to_u64()
+        let scale = std.f32.from_bits(word(d, m.scales_at + id * 4))
+        let row = m.rows_at + id * DIM
+        for k in 0..DIM { sum[k] = sum[k] + d[row + k].to_i8().to_f32() * scale }
+    }
+    // The mean and the sum point the same way, so there is no need to divide.
+    normalize(move sum)
+}
+
+/// `v` scaled to length 1; `.None` if it has no direction.
+pub fn normalize(move v: Vec<f32>) -> Option<Vec<f32>> {
+    let squares: f32 = 0.0
+    for i in 0..v.len() { squares = squares + v[i] * v[i] }
+    if !(squares > 0.0) { return .None }
+    let length = std.f32.sqrt(squares)
+    for i in 0..v.len() { v[i] = v[i] / length }
+    .Some(v)
+}
+
+/// A vector as `i8`, with its largest number at 127. The scale is not kept:
+/// closeness does not depend on it.
+pub fn quantize(v: [f32]) -> Vec<i8> {
+    let largest: f32 = 0.0
+    for i in 0..v.len() {
+        let size = if v[i] < 0.0 { 0.0 - v[i] } else { v[i] }
+        if size > largest { largest = size }
+    }
+    let out: Vec<i8> = Vec.with_capacity(v.len())
+    for i in 0..v.len() {
+        let x = if largest > 0.0 { v[i] / largest * 127.0 } else { 0.0f32 }
+        let rounded = if x < 0.0 { x - 0.5 } else { x + 0.5 }
+        out.push(rounded.to_i8())
+    }
+    out
+}
+
+/// The cosine of two equally long vectors: 1 is the same direction, 0 unrelated.
+/// A vector of zeros is close to nothing (0).
+pub fn cosine(a: [f32], b: [f32]) -> f32 requires a.len() == b.len() {
+    let dot: f32 = 0.0
+    let aa: f32 = 0.0
+    let bb: f32 = 0.0
+    for i in 0..a.len() {
+        dot = dot + a[i] * b[i]
+        aa = aa + a[i] * a[i]
+        bb = bb + b[i] * b[i]
+    }
+    if aa > 0.0 && bb > 0.0 { dot / std.f32.sqrt(aa * bb) } else { 0.0 }
+}
+
+/// A place in a flat list and how close it is.
+@derive(Copy, Show)
+pub struct Hit { pub index: u64, pub score: f32 }
+
+/// Keeps `best` as the `k` highest scores, highest first; ties keep list order.
+fn offer(mut best: Vec<Hit>, k: u64, hit: Hit) {
+    if best.len() == k {
+        if k == 0 || !(hit.score > best[k - 1].score) { return }
+        best.truncate(k - 1)
+    }
+    best.push(hit)
+    let i = best.len() - 1
+    while i > 0 && hit.score > best[i - 1].score {
+        best[i] = best[i - 1]
+        i -= 1
+    }
+    best[i] = hit
+}
+
+/// The `k` vectors of an `i8` list closest to `query` (see `quantize`).
+pub fn top_k_i8(query: [i8], list: [i8], k: u64) -> Vec<Hit> requires query.len() == DIM && list.len() % DIM == 0 {
+    let query_squares: i32 = 0
+    for i in 0..DIM { query_squares += query[i].to_i32() * query[i].to_i32() }
+    let best: Vec<Hit> = []
+    for n in 0..list.len() / DIM {
+        let row = n * DIM
+        let dots = std.simd.i32x4.splat(0)
+        let squares = std.simd.i32x4.splat(0)
+        let at: u64 = 0
+        while at < DIM {
+            let a = std.simd.i8x16.load_slice(query, at)
+            let b = std.simd.i8x16.load_slice(list, row + at)
+            dots = std.simd.i8x16.sdot(dots, a, b)
+            squares = std.simd.i8x16.sdot(squares, b, b)
+            at += 16
+        }
+        let dot = std.simd.i32x4.reduce_add(dots)
+        let own = std.simd.i32x4.reduce_add(squares)
+        let score = if own > 0 && query_squares > 0 {
+            dot.to_f32() / std.f32.sqrt(own.to_f32() * query_squares.to_f32())
+        } else {
+            0.0f32
+        }
+        offer(mut best, k, Hit { index: n, score })
+    }
+    best
+}
+
+/// The `k` vectors of an `f32` list closest to `query`.
+pub fn top_k_f32(query: [f32], list: [f32], k: u64) -> Vec<Hit> requires query.len() == DIM && list.len() % DIM == 0 {
+    let best: Vec<Hit> = []
+    for n in 0..list.len() / DIM {
+        let row = n * DIM
+        offer(mut best, k, Hit { index: n, score: cosine(query, list[row..row + DIM]) })
+    }
+    best
+}

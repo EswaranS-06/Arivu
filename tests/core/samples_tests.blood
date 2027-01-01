@@ -1,0 +1,52 @@
+/// Loads the 200 sample memories (read-only input) and checks every text reads back exactly.
+namespace core_tests
+
+@derive(std.Json)
+struct Sample { id: str, title: str, body: str }
+
+fn read_samples() -> Vec<Sample> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let lines = std.sys.Fs.read_text("tests/samples/memories.jsonl")?.lines()
+    let out: Vec<Sample> = []
+    for line in lines {
+        if !line.trim().is_empty() { out.push(std.json.decode<Sample>(line)?) }
+    }
+    out
+}
+
+fn read_missing() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    std.json.decode<Vec<str>>(std.sys.Fs.read_text("tests/samples/missing_links.json")?)?
+}
+
+test "all 200 sample memories load, read back exactly, and the unwritten links match the list" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Fixed } {
+            let samples = read_samples()?
+            assert samples.len() == 200
+            let missing = read_missing()?
+            let dir = temp_dir()?
+            defer drop_dir(dir)
+            let s = core.open(dir)?
+            defer core.close(move s)
+
+            let ids: Vec<i64> = []
+            for sample in samples {
+                ids.push(s.create(owner(), sample.title, sample.body)?.id)
+            }
+            assert s.list(core.Page { limit: 200 })?.len() == 200
+
+            let seen_missing: Vec<str> = []
+            for i in 0..samples.len() {
+                let m = s.read(ids[i])?
+                assert m.title == samples[i].title
+                assert m.text == samples[i].body
+                for title in s.links_of(ids[i])?.not_written {
+                    if !seen_missing.contains(title) { seen_missing.push(move title.clone()) }
+                }
+            }
+
+            assert seen_missing.len() == missing.len()
+            for title in missing { assert seen_missing.contains(title) }
+            for title in seen_missing { assert missing.contains(title) }
+        }
+    }
+}

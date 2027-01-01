@@ -1,0 +1,280 @@
+/// Everyday stories for the memory core. Each test reads like one thing a person does.
+namespace core_tests
+
+test "create then read gives back the title and text" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Fixed } {
+            let dir = temp_dir()?
+            defer drop_dir(dir)
+            let s = core.open(dir)?
+            defer core.close(move s)
+            let w = s.create(owner(), "Kitchen shelves", "Top shelf: oils.")?
+            assert w.version == 1
+            let m = s.read(w.id)?
+            assert m.title == "Kitchen shelves"
+            assert m.text == "Top shelf: oils."
+            assert m.version == 1
+        }
+    }
+}
+
+test "append twice, and the history keeps each step" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Fixed } {
+            let dir = temp_dir()?
+            defer drop_dir(dir)
+            let s = core.open(dir)?
+            defer core.close(move s)
+            let w = s.create(owner(), "Log", "one")?
+            let _ = s.append(owner(), w.id, .None, "two")?
+            let _ = s.append(owner(), w.id, .None, "three")?
+            assert s.read(w.id)?.text == "one\ntwo\nthree"
+            let history = s.history(w.id, core.Page {})?
+            assert history.len() == 3
+            assert s.read_version(w.id, 1)?.text == "one"
+            assert s.read_version(w.id, 2)?.text == "one\ntwo"
+            assert s.read_version(w.id, 3)?.text == "one\ntwo\nthree"
+        }
+    }
+}
+
+test "alter one sentence and leave the rest alone" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Fixed } {
+            let dir = temp_dir()?
+            defer drop_dir(dir)
+            let s = core.open(dir)?
+            defer core.close(move s)
+            let w = s.create(owner(), "Plants", "Water on Monday. Feed in spring.")?
+            let _ = s.alter(owner(), at(w), "Water on Monday.", "Water on Friday.")?
+            assert s.read(w.id)?.text == "Water on Friday. Feed in spring."
+        }
+    }
+}
+
+test "an update with an old version is refused and the text stays" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Fixed } {
+            let dir = temp_dir()?
+            defer drop_dir(dir)
+            let s = core.open(dir)?
+            defer core.close(move s)
+            let w = s.create(owner(), "Passport", "Expires in May.")?
+            let seen = at(w)
+            let _ = s.update(connection(), seen, .None, .Some("Expires in June."))?
+            assert code_of(try s.update(owner(), seen, .None, .Some("Expires in July."))) == "conflict"
+            assert s.read(w.id)?.text == "Expires in June."
+            assert s.read(w.id)?.version == 2
+        }
+    }
+}
+
+test "rename a memory and the link in another memory follows it" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Fixed } {
+            let dir = temp_dir()?
+            defer drop_dir(dir)
+            let s = core.open(dir)?
+            defer core.close(move s)
+            let alpha = s.create(owner(), "Alpha", "The first note.")?
+            let note = s.create(owner(), "Index", "See [[Alpha]] for details.")?
+            let _ = s.rename(owner(), at(alpha), "Beta")?
+            assert s.read(note.id)?.text == "See [[Beta]] for details."
+            assert s.find("Beta")? == .Some(alpha.id)
+            assert s.find("Alpha")? == .None
+        }
+    }
+}
+
+test "remove a memory, find it in Trash, and restore it" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Fixed } {
+            let dir = temp_dir()?
+            defer drop_dir(dir)
+            let s = core.open(dir)?
+            defer core.close(move s)
+            let keep = s.create(owner(), "Keep", "stays")?
+            let gone = s.create(owner(), "Old receipt", "paper copy filed")?
+            let _ = s.remove(owner(), at(gone))?
+            assert titles_of(s.list(core.Page {})?) == ["Keep"]
+            assert titles_of(s.list_trash(core.Page {})?) == ["Old receipt"]
+            assert s.read(gone.id)?.trashed.is_some()
+            let _ = s.restore(owner(), gone.id, .None)?
+            assert s.read(gone.id)?.trashed.is_none()
+            assert titles_of(s.list(core.Page {})?).len() == 2
+            assert s.read(keep.id)?.text == "stays"
+        }
+    }
+}
+
+test "merge two notes, then undo the merge and both come back" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Fixed } {
+            let dir = temp_dir()?
+            defer drop_dir(dir)
+            let s = core.open(dir)?
+            defer core.close(move s)
+            let a = s.create(owner(), "Pickle A", "jar in cupboard")?
+            let b = s.create(owner(), "Pickle B", "jar in fridge")?
+            let merged = s.merge(owner(), at(a), [at(b)], "Pickles", "jars in cupboard and fridge")?
+            assert s.read(a.id)?.text == "jars in cupboard and fridge"
+            assert s.read(b.id)?.trashed.is_some()
+            let _ = s.undo(owner(), merged.written.change)?
+            assert s.read(b.id)?.trashed.is_none()
+            assert s.read(a.id)?.text == "jar in cupboard"
+            assert s.read(a.id)?.title == "Pickle A"
+        }
+    }
+}
+
+test "undo an update puts back the text from before" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Fixed } {
+            let dir = temp_dir()?
+            defer drop_dir(dir)
+            let s = core.open(dir)?
+            defer core.close(move s)
+            let w = s.create(owner(), "Wifi", "Password is old")?
+            let changed = s.update(connection(), at(w), .None, .Some("Password is new"))?
+            assert s.read(w.id)?.text == "Password is new"
+            let undone = s.undo(owner(), changed.change)?
+            assert undone.change != changed.change
+            assert s.read(w.id)?.text == "Password is old"
+        }
+    }
+}
+
+test "a link to a memory not written yet shows as missing, then connects" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Fixed } {
+            let dir = temp_dir()?
+            defer drop_dir(dir)
+            let s = core.open(dir)?
+            defer core.close(move s)
+            let plan = s.create(owner(), "Trip plan", "Book the train. Details in [[Train tickets]].")?
+            let early = s.links_of(plan.id)?
+            assert early.not_written == ["Train tickets"]
+            assert early.out.len() == 0
+            let tickets = s.create(owner(), "Train tickets", "Seat 14C")?
+            let later = s.links_of(plan.id)?
+            assert later.not_written.len() == 0
+            assert later.out.len() == 1
+            assert later.out[0].id == tickets.id
+            assert later.out[0].title == "Train tickets"
+        }
+    }
+}
+
+test "links_of lists the memories this one links to and the ones that link here" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Fixed } {
+            let dir = temp_dir()?
+            defer drop_dir(dir)
+            let s = core.open(dir)?
+            defer core.close(move s)
+            let hub = s.create(owner(), "Hub", "Goes to [[Spokes]] and [[Garage]].")?
+            let spokes = s.create(owner(), "Spokes", "Back to [[Hub]].")?
+            let _ = s.create(owner(), "Garage", "Bike parts. See [[Hub]].")?
+            let links = s.links_of(hub.id)?
+            assert titles_of_links(links.out) == ["Spokes", "Garage"]
+            assert titles_of_links(links.incoming) == ["Spokes", "Garage"]
+            assert links.not_written.len() == 0
+            assert s.links_of(spokes.id)?.out[0].id == hub.id
+        }
+    }
+}
+
+fn titles_of_links(links: Vec<core.LinkTo>) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in links { out.push(l.title.clone()) }
+    out
+}
+
+test "list shows the newest memory first" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test } {
+            let dir = temp_dir()?
+            defer drop_dir(dir)
+            let s = core.open(dir)?
+            defer core.close(move s)
+            let first = s.create(owner(), "First", "1")?
+            std.sys.Clock.Test.advance(std.time.seconds(1))
+            let _ = s.create(owner(), "Second", "2")?
+            std.sys.Clock.Test.advance(std.time.seconds(1))
+            let _ = s.create(owner(), "Third", "3")?
+            assert titles_of(s.list(core.Page {})?) == ["Third", "Second", "First"]
+            // Changing the oldest one moves it to the top. Its id is the lowest,
+            // so only the time can put it there.
+            std.sys.Clock.Test.advance(std.time.seconds(1))
+            let _ = s.append(owner(), first.id, .None, "more")?
+            assert titles_of(s.list(core.Page {})?) == ["First", "Third", "Second"]
+        }
+    }
+}
+
+test "a second memory with the same title is refused, ignoring case" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Fixed } {
+            let dir = temp_dir()?
+            defer drop_dir(dir)
+            let s = core.open(dir)?
+            defer core.close(move s)
+            let _ = s.create(owner(), "Recipes", "soup")?
+            assert code_of(try s.create(owner(), "recipes", "bread")) == "title_taken"
+            assert titles_of(s.list(core.Page {})?) == ["Recipes"]
+        }
+    }
+}
+
+test "an empty title is refused" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Fixed } {
+            let dir = temp_dir()?
+            defer drop_dir(dir)
+            let s = core.open(dir)?
+            defer core.close(move s)
+            assert code_of(try s.create(owner(), "   ", "no name")) == "title_empty"
+            assert s.list(core.Page {})?.is_empty()
+        }
+    }
+}
+
+test "a connection cannot empty Trash, but the owner can" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Fixed } {
+            let dir = temp_dir()?
+            defer drop_dir(dir)
+            let s = core.open(dir)?
+            defer core.close(move s)
+            let w = s.create(owner(), "Draft", "to delete")?
+            let _ = s.remove(owner(), at(w))?
+            assert code_of(try s.empty_trash(connection())) == "owner_only"
+            assert titles_of(s.list_trash(core.Page {})?) == ["Draft"]
+            let emptied = s.empty_trash(owner())?
+            assert emptied.count == 1
+            assert s.list_trash(core.Page {})?.is_empty()
+        }
+    }
+}
+
+test "close the store, open it again, and everything is still there" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Fixed } {
+            let dir = temp_dir()?
+            defer drop_dir(dir)
+            {
+                let s = core.open(dir)?
+                defer core.close(move s)
+                let w = s.create(owner(), "Durable", "still here after reopen")?
+                let _ = s.append(owner(), w.id, .None, "second line")?
+            }
+            let again = core.open(dir)?
+            defer core.close(move again)
+            let m = again.read(1)?
+            assert m.title == "Durable"
+            assert m.text == "still here after reopen\nsecond line"
+            assert m.version == 2
+            assert again.history(1, core.Page {})?.len() == 2
+        }
+    }
+}

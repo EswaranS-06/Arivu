@@ -1,0 +1,10 @@
+/// Stage 0 sudden-stop test: is `bsqlite` safe to keep memories in?
+Package {
+    name: "crash"
+    src: "."
+    entry: "crash.main"
+    caps: [.Clock, .Env, .Fs, .Random, .Stdio]
+    deps: [
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+}

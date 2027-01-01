@@ -1,0 +1,142 @@
+/// The model file written by `tools/shrink_model.py` (its layout is documented there).
+/// The file is kept as one buffer and read in place, so loading copies nothing.
+namespace search
+
+pub const DIM: u64 = 256
+const HEADER: u64 = 96
+const VERSION: u32 = 1
+
+/// Why a file could not be loaded.
+@derive(Show)
+pub enum ModelError {
+    /// The file could not be read at all.
+    Unreadable,
+    /// The first eight bytes are not this format's.
+    NotAModel,
+    WrongVersion { found: u32 },
+    /// Shorter or longer than its own header says.
+    WrongSize { expected: u64, found: u64 },
+    /// The checksum or a table inside does not add up.
+    Damaged { why: str },
+}
+
+/// A loaded model. The `_at` fields are byte offsets into `data`.
+pub struct Model {
+    priv data: Vec<u8>,
+    n_tokens: u64,
+    priv unk_id: u32,
+    priv max_word_chars: u64,
+    priv max_tokens: u64,
+    priv max_chars: u64,
+    priv n_added: u64,
+    priv n_norm: u64,
+    priv n_class: u64,
+    priv n_slots: u64,
+    priv added_at: u64,
+    priv norm_at: u64,
+    priv class_at: u64,
+    priv pool_at: u64,
+    priv pool_len: u64,
+    priv offsets_at: u64,
+    priv vocab_at: u64,
+    priv slots_at: u64,
+    priv scales_at: u64,
+    priv rows_at: u64,
+}
+
+fn word(data: [u8], at: u64) -> u32 { std.bytes.load_u32_le(data, at) }
+
+fn damaged(why: str) -> ModelError { .Damaged { why: why.clone() } }
+
+/// Reads and checks the model file at `path`.
+pub fn load(path: str) -> Model needs { std.sys.Fs } fails { ModelError } {
+    let data = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => fail .Unreadable
+    }
+    from_bytes(move data)?
+}
+
+/// Checks `data` and takes it over. A bad file is an error here, never a trap later.
+pub fn from_bytes(move data: Vec<u8>) -> Model fails { ModelError } {
+    let size = data.len()
+    if size < 8 || data[0..8] != std.bytes.of_str("ARIVUEMB") { fail .NotAModel }
+    if size < HEADER { fail .WrongSize { expected: HEADER, found: size } }
+    let d: [u8] = data
+    let version = word(d, 8)
+    if version != VERSION { fail .WrongVersion { found: version } }
+    if word(d, 12).to_u64() != DIM { fail damaged("unsupported number of dimensions") }
+
+    // Every count is a u32, so none of these sums can overflow a u64.
+    let n_tokens = word(d, 16).to_u64()
+    let n_added = word(d, 36).to_u64()
+    let n_norm = word(d, 40).to_u64()
+    let n_class = word(d, 44).to_u64()
+    let pool_len = word(d, 48).to_u64()
+    let vocab_len = word(d, 52).to_u64()
+    let n_slots = word(d, 56).to_u64()
+
+    let added_at = HEADER
+    let norm_at = added_at + n_added * 12
+    let class_at = norm_at + n_norm * 20
+    let pool_at = class_at + n_class * 12
+    let offsets_at = pool_at + pool_len
+    let vocab_at = offsets_at + (n_tokens + 1) * 4
+    let slots_at = vocab_at + vocab_len
+    let scales_at = slots_at + n_slots * 4
+    let rows_at = scales_at + n_tokens * 4
+    let expected = rows_at + n_tokens * DIM
+    if size != expected { fail .WrongSize { expected, found: size } }
+
+    let crc = std.hash.crc32_from(std.hash.crc32(d[0..60]), d[64..size])
+    if crc != word(d, 60) { fail damaged("checksum does not match") }
+
+    // The checksum catches damage. These catch a wrong writer.
+    if n_slots == 0 || n_slots & (n_slots - 1) != 0 || n_slots <= n_tokens {
+        fail damaged("bad hash table size")
+    }
+    let free: u64 = 0
+    for i in 0..n_slots {
+        let slot = word(d, slots_at + i * 4).to_u64()
+        if slot > n_tokens { fail damaged("hash table names a missing token") }
+        if slot == 0 { free += 1 }
+    }
+    if free == 0 { fail damaged("hash table is full") }
+    let last: u64 = 0
+    for i in 0..=n_tokens {
+        let at = word(d, offsets_at + i * 4).to_u64()
+        if at < last || at > vocab_len { fail damaged("bad vocabulary offsets") }
+        last = at
+    }
+    for i in 0..n_added {
+        let at = added_at + i * 12
+        let len = word(d, at + 8).to_u64()
+        if len == 0 || word(d, at + 4).to_u64() + len > pool_len || word(d, at).to_u64() >= n_tokens {
+            fail damaged("bad special token")
+        }
+    }
+    for i in 0..n_norm {
+        let at = norm_at + i * 20
+        if word(d, at + 8) == 4 {
+            let off = word(d, at + 12).to_u64()
+            let len = word(d, at + 16).to_u64()
+            if off + len > pool_len { fail damaged("bad normalizer text") }
+            let _ = std.bytes.validate_utf8(d[pool_at + off..pool_at + off + len]) catch {
+                std.Malformed { .. } => fail damaged("normalizer text is not UTF-8")
+            }
+        }
+    }
+    for i in 0..n_tokens {
+        let scale = std.f32.from_bits(word(d, scales_at + i * 4))
+        if !(scale >= 0.0 && scale < 1000000.0) { fail damaged("bad row scale") }
+    }
+
+    let unk_id = word(d, 20)
+    let max_word_chars = word(d, 24).to_u64()
+    let max_tokens = word(d, 28).to_u64()
+    let max_chars = word(d, 32).to_u64()
+    Model {
+        data: move data, n_tokens, unk_id, max_word_chars, max_tokens, max_chars,
+        n_added, n_norm, n_class, n_slots, added_at, norm_at, class_at, pool_at,
+        pool_len, offsets_at, vocab_at, slots_at, scales_at, rows_at,
+    }
+}

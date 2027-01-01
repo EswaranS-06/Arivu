@@ -1,0 +1,85 @@
+/// Trash: remove, restore, and deleting for good (owner only).
+namespace core
+
+/// Moves a memory to Trash. Links to it become "not written yet".
+pub fn Store.remove(mut s: Store, actor: Actor, at: Ref) -> Written
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    s.heal()?
+    in_transaction(mut s.db, "BEGIN IMMEDIATE") { mut db =>
+        let current = expect_live(mut db, at.id, .Some(at.version))?
+        let state = State {
+            title: current.state.title.clone(),
+            text: current.state.text.clone(),
+            trashed: .Some(std.sys.Clock.wall().ns),
+            merged_into: .None,
+        }
+        commit(mut db, actor, .Remove, [Edit { id: at.id, state, origin: .None }])?
+    }?
+}
+
+/// Brings a memory back. Give `title` if the old one is now taken.
+pub fn Store.restore(mut s: Store, actor: Actor, id: i64, title: Option<str> = .None) -> Written
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    s.heal()?
+    in_transaction(mut s.db, "BEGIN IMMEDIATE") { mut db =>
+        let current = load(mut db, id)?
+        if current.state.trashed.is_none() { fail Error.NotInTrash { id } }
+        let new_title = match title {
+            .Some(t) => clean_title(t)?
+            .None => current.state.title.clone()
+        }
+        commit(mut db, actor, .Restore, [live_edit(id, new_title, current.state.text)])?
+    }?
+}
+
+fn require_owner(actor: Actor) fails { Error } {
+    if !(actor is .Owner) { fail Error.OwnerOnly }
+}
+
+/// Deletes one memory in Trash and all its versions. It cannot be undone.
+fn delete_for_good(mut db: bsqlite.Database, id: i64) needs { std.sys.Fs } fails { Error } {
+    let _ = exec(mut db, "DELETE FROM link WHERE source = ?", [int(id)])?
+    let _ = exec(mut db, "DELETE FROM version WHERE memory = ?", [int(id)])?
+    let _ = exec(mut db, "DELETE FROM memory WHERE id = ?", [int(id)])?
+}
+
+/// Returns the id of the change.
+pub fn Store.purge(mut s: Store, actor: Actor, id: i64) -> i64
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    require_owner(actor)?
+    s.heal()?
+    in_transaction(mut s.db, "BEGIN IMMEDIATE") { mut db =>
+        let current = load(mut db, id)?
+        if current.state.trashed.is_none() { fail Error.NotInTrash { id } }
+        let ctx = begin_change(mut db, actor, .Purge, .None)?
+        delete_for_good(mut db, id)?
+        set_touched(mut db, ctx, 1)?
+        ctx.change
+    }?
+}
+
+pub fn Store.empty_trash(mut s: Store, actor: Actor) -> Emptied
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    require_owner(actor)?
+    s.heal()?
+    in_transaction(mut s.db, "BEGIN IMMEDIATE") { mut db =>
+        let rows = query(mut db, "SELECT id FROM memory WHERE trashed IS NOT NULL", [])?
+        let count = rows.len()
+        let change: i64 = 0
+        if count > 0 {
+            let ctx = begin_change(mut db, actor, .EmptyTrash, .None)?
+            for r in 0..count { delete_for_good(mut db, col_int(rows, r, 0)?)? }
+            set_touched(mut db, ctx, count)?
+            change = ctx.change
+        }
+        Emptied { count, change }
+    }?
+}

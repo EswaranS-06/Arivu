@@ -1,0 +1,10 @@
+/// Everyday stories for the memory core, and a load check on the 200 sample memories.
+Package {
+    name: "core_tests"
+    src: "."
+    caps: [.Clock, .Fs, .Random, .Stdio]
+    test_caps: [.Env]
+    deps: [
+        Dep { name: "core", caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+}

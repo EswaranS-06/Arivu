@@ -1,0 +1,10 @@
+/// Sudden-stop test and timings for the memory core.
+Package {
+    name: "core_crash"
+    src: "."
+    entry: "core_crash.main"
+    caps: [.Clock, .Env, .Fs, .Random, .Stdio]
+    deps: [
+        Dep { name: "core", caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+}

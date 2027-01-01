@@ -1,0 +1,330 @@
+/// One test per finding of the independent review (C1..M8, T1).
+namespace core
+
+fn repeated(piece: str, size: u64) -> str {
+    let out = ""
+    while out.len() < size { out.push(piece) }
+    out
+}
+
+/// The C1 text: quoted deep fences that each search for a closer.
+fn quoted_fences(size: u64) -> str {
+    let out = repeated(">     ```z\nx\n", size)
+    out.push("    ```\n")
+    out
+}
+
+fn falling(size: u64) -> str {
+    let out = ""
+    let len: u64 = size / 700
+    while len >= 3 && out.len() < size / 2 {
+        out.push("    ")
+        for _ in 0..len { out.push("~") }
+        out.push("\n")
+        len -= 1
+    }
+    while out.len() < size { out.push("x\n") }
+    out
+}
+
+/// Nanoseconds to read `text` and run the pure edits over it.
+fn work_on(text: str) -> u64 needs { std.sys.Clock } {
+    let timer = std.time.Timer.start()
+    let _ = scan(text)
+    let _ = try add_related(text, "Added")
+    let _ = try remove_related(text, "a")
+    let _ = try append_section(text, "Related", "x")
+    let _ = try replace_section(text, "Related", "x")
+    let _ = rewrite_links(text, ["a"], "b")
+    timer.elapsed_ns()
+}
+
+/// Four times the text may take at most ten times as long (16 would be
+/// quadratic), with 100 ms of slack for a busy machine.
+fn grows_in_line(small: u64, large: u64) -> bool { large <= small * 10 + 100000000 }
+
+test "review C1 hostile text takes time in a straight line with its size" {
+    provide { std.sys.Host } {
+    let small = work_on(quoted_fences(65536))
+    let large = work_on(quoted_fences(262144))
+    assert grows_in_line(small, large)
+    for piece in [
+        "    ```\n", ">     ```\n>> x\n", "> ```\n", "- ```\n", "[", "[[", "`", "\\`", "a\n---\n", "a\n",
+        "# Related\n", "## Related\n- [[a]]\n", "[[a]] ", "- [[a]]\n", "> ", "###### h\n", "    ```x\n",
+    ] {
+        let small = work_on(repeated(piece, 32768))
+        let large = work_on(repeated(piece, 131072))
+        assert grows_in_line(small, large)
+    }
+    // Deep fences of falling length, then a long tail with no closer.
+    assert grows_in_line(work_on(falling(65536)), work_on(falling(262144)))
+    }
+}
+
+fn outline(text: str) -> str {
+    let out = ""
+    for h in scan(text).headings {
+        out.push("${h.level}:${h.name};")
+    }
+    out
+}
+
+test "review C2 a new section body cannot swallow the next underlined heading" {
+    let text = "## Tasks\n\nold\n\nNotes\n-----\n\nn\n"
+    let out = replace_section(text, "Tasks", "buy milk\n")?
+    assert outline(out) == "2:Tasks;2:Notes;"
+    assert out == "## Tasks\nbuy milk\n\nNotes\n-----\n\nn\n"
+    assert outline(replace_section(text, "Tasks", "- item")?) == "2:Tasks;2:Notes;"
+    assert outline(replace_section("## A\nNotes\n---\n", "A", "> quote\n")?) == "2:A;2:Notes;"
+    let appended = append_section("## A\nNotes\n---\nn\n", "A", "x")?
+    assert outline(appended) == "2:A;2:Notes;"
+    assert appended == "## A\nx\n\nNotes\n---\nn\n"
+    assert code_of(try replace_section(text, "Tasks", "```\nopen")) == "section_broken"
+    assert code_of(try replace_section(text, "Tasks", "## Sibling\n")) == "section_broken"
+    assert code_of(try append_section(text, "Tasks", "```\nopen")) == "section_broken"
+    // With nothing after the section there is nothing to swallow.
+    assert code_of(try replace_section("## A\n", "A", "```\nopen")) == "ok"
+    assert code_of(try replace_section(text, "Tasks", "### Sub\nmore\n")) == "ok"
+}
+
+const BLOCKS: [str; 16] = [
+    "# One\n", "## Two\n", "### Three\n", "Under\n---\n", "Big\n===\n", "word\n", "\n", "- item\n", "> quote\n",
+    "```\ncode\n```\n", "```\n", "    deep\n", "[[a]]\n", "---\n", "Two lines\n", "tail",
+]
+
+fn random_blocks(mut d: Dice, most: u64) -> str {
+    let out = ""
+    for _ in 0..d.roll(most) { out.push(BLOCKS[d.roll(16)]) }
+    out
+}
+
+fn without_trailing_breaks(s: str) -> str {
+    let end = s.len()
+    while end > 0 && (s.byte(end - 1) == '\n' || s.byte(end - 1) == '\r') { end -= 1 }
+    s[0..end].clone()
+}
+
+/// Replaces section `index` and checks the promises, if the call is accepted.
+fn check_replace(text: str, index: u64, body: str) -> bool fails { Error } {
+    let doc = scan(text)
+    let name = doc.headings[index].name.clone()
+    let named = try find_section(text, name)
+    if named is .Err(_) { return false }
+    let changed = try replace_section(text, name, body)
+    if changed is .Err(e) {
+        assert e.code() == "section_broken"
+        return false
+    }
+    let out = replace_section(text, name, body)?
+    let after = scan(out)
+    let old_end = section_end(doc, index, text.len())
+    let new_end = section_end(after, index, out.len())
+    assert after.headings[index].name == name
+    assert without_trailing_breaks(out[after.headings[index].body..new_end]) == without_trailing_breaks(body)
+    // The headings before and after the section are the same ones, in order.
+    let kept: u64 = 0
+    for i in 0..doc.headings.len() {
+        if doc.headings[i].start >= old_end { kept += 1 }
+    }
+    let left: u64 = 0
+    for i in 0..after.headings.len() {
+        if after.headings[i].start >= new_end { left += 1 }
+    }
+    assert left == kept
+    for i in 0..index {
+        assert after.headings[i].name == doc.headings[i].name
+    }
+    for i in 0..kept {
+        let was = doc.headings.len() - 1 - i
+        let now = after.headings.len() - 1 - i
+        assert after.headings[now].name == doc.headings[was].name
+        assert after.headings[now].level == doc.headings[was].level
+    }
+    true
+}
+
+test "review C2 random documents keep their other sections" (seed: u64) {
+    provide { std.sys.Host } {
+        let d = Dice { state: seed * 6151 + 17 }
+        let accepted: u64 = 0
+        for _ in 0..600u64 {
+            let text = random_blocks(mut d, 12)
+            let count = scan(text).headings.len()
+            if count == 0 { continue }
+            let index = d.roll(count)
+            if check_replace(text, index, random_blocks(mut d, 5))? { accepted += 1 }
+
+            let name = scan(text).headings[index].name.clone()
+            let grown = try append_section(text, name, random_blocks(mut d, 4))
+            if grown is .Ok(out) {
+                assert only_added(text, out)
+                let before = scan(text).headings.len()
+                assert scan(out).headings.len() >= before
+            }
+        }
+        assert accepted > 100
+    }
+}
+
+test "review I1 an indented line does not close a fence, so rename leaves code alone" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        let a = add(mut s, "Old", "")?
+        let text = "```\n    ```\n[[Old]]\n```\n[[Old]]\n"
+        let b = add(mut s, "B", text)?
+        let _ = s.rename(ME, at(a), "New")?
+        assert text_of(mut s, b.id)? == "```\n    ```\n[[Old]]\n```\n[[New]]\n"
+    }
+    assert titles_in("- ```\n      ```\n  [[a]]\n  ```\n[[b]]") == "b;"
+    assert titles_in("10. ```\n    [[a]]\n    ```\n[[b]]") == "b;"
+}
+
+test "review I2 a fence search at one quote depth says nothing about another" {
+    assert titles_in("    ~~~\n>     ~~~\n>     [[code]]\n>     ~~~\n[[b]]") == "b;"
+    assert titles_in(">     ~~~\n\n    ~~~\n    [[code]]\n    ~~~\n[[b]]") == "b;"
+}
+
+test "review I3 M1 M7 titles that would break or hide a link are refused" {
+    for bad in [
+        "a`b", "`", "ends\\", "a\u{200b}", "\u{2060}a", "a\u{feff}b", "a\u{200e}", "a\u{200f}", "a\u{202a}",
+        "a\u{202b}", "a\u{202c}", "a\u{202d}", "a\u{202e}", "a\u{2066}", "a\u{2067}", "a\u{2068}", "a\u{2069}",
+    ] {
+        assert code_of(try clean_title(bad)) == "title_bad_char"
+    }
+    assert code_of(try clean_title("க\u{200c}ஷ a\u{200d}b in\\side")) == "ok"
+    assert titles_in("[[a`b]] [[c\\]] [[d]]") == "d;"
+}
+
+test "review I4 a rename may grow a linking memory a little past the limit" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        let a = add(mut s, "A", "x")?
+        let full = "[[A]] "
+        while full.len() < MAX_TEXT_BYTES { full.push("y") }
+        let big = add(mut s, "Big", full)?
+        let renamed = s.rename(ME, at(a), "A longer title")?
+        let grown = s.read(big.id)?
+        assert grown.text.len() > MAX_TEXT_BYTES
+        assert grown.version == 2
+        // It can be removed, restored, shrunk and undone, but not grown.
+        assert code_of(try s.append(ME, big.id, .None, "z")) == "text_too_large"
+        let bigger = grown.text.clone()
+        bigger.push("z")
+        assert code_of(try s.update(ME, Ref { id: big.id, version: 2 }, .None, .Some(bigger))) == "text_too_large"
+        let gone = s.remove(ME, Ref { id: big.id, version: 2 })?
+        let back = s.restore(ME, big.id)?
+        let small = s.alter(ME, at(back), "[[A longer title]] ", "")?
+        assert text_of(mut s, big.id)?.len() < grown.text.len()
+        let _ = s.undo(ME, small.change)?
+        assert text_of(mut s, big.id)? == grown.text
+        let _ = s.undo(ME, back.change)?
+        let _ = s.undo(ME, gone.change)?
+        let _ = s.undo(ME, renamed.change)?
+        assert text_of(mut s, big.id)? == full
+        assert broken_invariant(mut s)? == ""
+    }
+}
+
+test "review I4 a rename that grows a linker too far names it and changes nothing" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        let a = add(mut s, "A", "x")?
+        let _ = add(mut s, "Small", "[[A]]")?
+        let many = repeated("[[A]] ", MAX_TEXT_BYTES - 16)
+        let big = add(mut s, "Blocker", many)?
+        let before = everything(mut s)?
+        let .Err(e) = try s.rename(ME, at(a), "A much longer title") else { assert false; return }
+        let .LinkerTooLarge { id, title } = e else { assert false; return }
+        assert id == big.id && title == "Blocker"
+        assert everything(mut s)? == before
+    }
+}
+
+test "review I3 a rewrite that would not give the intended links is rejected" {
+    assert rewrite_links("[[x]] [[y]]", ["x"], "z]]") is .None
+    assert rewrite_links("[[x]]", ["x"], "a|b") is .None
+    assert rewrite_links("[[x]] [[y]]", ["x"], "z") == .Some("[[z]] [[y]]")
+}
+
+test "review M2 M3 the folder and side files must be private" {
+    provide { std.sys.Host } {
+        let root = temp_dir()?
+        defer drop_dir(root)
+        let dir = "$root/new/state"
+        open_and_close(dir)?
+        assert std.sys.Fs.stat(dir)?.mode.to_u64() & 511 == 448
+        for side in ["-wal", "-shm"] {
+            let path = "$dir/arivu.db"
+            path.push(side)
+            std.sys.Fs.remove(path) ?? ()
+            let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 420)?
+            std.sys.Fs.close(move fd)?
+            assert code_of(try open_and_close(dir)) == "not_private"
+            std.sys.Fs.remove(path)?
+        }
+        open_and_close(dir)?
+    }
+}
+
+test "review M5 a call that changes nothing is refused and writes nothing" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        let a = add(mut s, "A", "# H\nbody\n")?
+        let before = everything(mut s)?
+        assert code_of(try s.append(ME, a.id, .None, "")) == "nothing_to_change"
+        assert code_of(try s.append(ME, a.id, .None, "", .Some("H"))) == "nothing_to_change"
+        assert code_of(try s.alter(ME, at(a), "body", "body")) == "nothing_to_change"
+        assert code_of(try s.alter_section(ME, at(a), "H", "body\n")) == "nothing_to_change"
+        assert code_of(try s.update(ME, at(a), .Some(" A "), .Some("# H\nbody\n"))) == "nothing_to_change"
+        assert code_of(try s.update(ME, at(a), .None, .Some("# H\nbody\n"))) == "nothing_to_change"
+        assert code_of(try s.rename(ME, at(a), "A")) == "nothing_to_change"
+        assert everything(mut s)? == before
+        assert code_of(try s.rename(ME, at(a), "a")) == "ok"
+    }
+}
+
+test "review M8 a locked file is reported after about a second" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let first = open(dir)?
+        defer close(move first)
+        let second = open(dir)?
+        defer close(move second)
+        run(mut first.db, "BEGIN IMMEDIATE")?
+        let timer = std.time.Timer.start()
+        assert code_of(try second.create(ME, "A", "a")) == "busy"
+        let ms = timer.elapsed_ms()
+        assert ms >= 500 && ms < 3000
+        run(mut first.db, "ROLLBACK")?
+    }
+}
+
+test "review T1 a rename writes no version for a linker whose text stays" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        let a = add(mut s, "alpha", "")?
+        let same = add(mut s, "Same", "[[Alpha]]")?
+        let other = add(mut s, "Other", "[[alpha]]")?
+        let renamed = s.rename(ME, at(a), "Alpha")?
+        assert s.read(same.id)?.version == 1
+        assert s.read(other.id)?.version == 2
+        assert s.changes(Page { limit: 1 })?[0].memories.len() == 2
+        assert renamed.version == 2
+    }
+}

@@ -1,0 +1,248 @@
+/// Text to word-piece ids, as `tokenizer.json` describes it (BERT normalizer,
+/// BERT pre-tokenizer, WordPiece) and as model2vec then trims the result.
+namespace search
+
+const SPACE: u32 = 1
+const PUNCT: u32 = 2
+
+/// Buffers reused while one text is split.
+struct Split {
+    ids: Vec<u32>,
+    /// The normalized characters of the part being split.
+    chars: Vec<u32>,
+    /// The UTF-8 bytes of the current word, and where each character starts.
+    word: std.bytes.Bytes,
+    starts: Vec<u64>,
+    /// A `##` piece being looked up.
+    probe: std.bytes.Bytes,
+}
+
+/// The range holding `cp` among `n` sorted ranges of `width` bytes, as its byte
+/// offset; 0 (the header, never a range) when there is none.
+fn range_of(d: [u8], base: u64, n: u64, width: u64, cp: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = n
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let at = base + mid * width
+        if word(d, at + 4) < cp {
+            lo = mid + 1
+        } else if word(d, at) > cp {
+            hi = mid
+        } else {
+            return at
+        }
+    }
+    0
+}
+
+/// Space and punctuation bits in the low byte, combining class in the next.
+fn class_of(m: Model, cp: u32) -> u32 {
+    let d: [u8] = m.data
+    let at = range_of(d, m.class_at, m.n_class, 12, cp)
+    if at == 0 { 0 } else { word(d, at + 8) }
+}
+
+fn push_text(mut out: Vec<u32>, bytes: [u8]) {
+    // Validated when the model was loaded, or taken from a `str`.
+    let text = std.text.from_utf8_lossy(bytes)
+    let at: u64 = 0
+    while at < text.len() {
+        let next = std.text.decode_char(text, at)
+        let c: u32 = next.c
+        out.push(c)
+        at += next.len
+    }
+}
+
+/// What the normalizer makes of one character.
+fn normalize_char(m: Model, cp: u32, mut out: Vec<u32>) {
+    let d: [u8] = m.data
+    let at = range_of(d, m.norm_at, m.n_norm, 20, cp)
+    if at == 0 {
+        out.push(cp)
+        return
+    }
+    let kind = word(d, at + 8)
+    let a = word(d, at + 12)
+    if kind == 1 {
+        out.push(cp.wrapping_add(a))
+    } else if kind == 2 {
+        out.push(' ')
+        out.push(cp.wrapping_add(a))
+        out.push(' ')
+    } else if kind == 3 && cp >= 0xac00 && cp <= 0xd7a3 {
+        let s = cp - 0xac00
+        out.push(0x1100 + s / 588)
+        out.push(0x1161 + s % 588 / 28)
+        if s % 28 != 0 { out.push(0x11a7 + s % 28) }
+    } else if kind == 4 {
+        let from = m.pool_at + a.to_u64()
+        push_text(mut out, d[from..from + word(d, at + 16).to_u64()])
+    }
+}
+
+/// Canonical ordering of combining marks, which NFD does across characters.
+/// Nearly every mark is removed, so there is almost never anything to move.
+fn order_marks(m: Model, mut chars: Vec<u32>) {
+    for i in 1..chars.len() {
+        if chars[i] < 0x300 { continue }
+        let ccc = class_of(m, chars[i]) >> 8
+        if ccc == 0 { continue }
+        let j = i
+        while j > 0 && (class_of(m, chars[j - 1]) >> 8) > ccc {
+            let earlier = chars[j - 1]
+            chars[j - 1] = chars[j]
+            chars[j] = earlier
+            j -= 1
+        }
+    }
+}
+
+/// The id of the token spelled `text`.
+fn lookup(m: Model, text: [u8]) -> Option<u32> {
+    let d: [u8] = m.data
+    let mask = m.n_slots - 1
+    let at = std.hash.fnv1a32(text).to_u64() & mask
+    while true {
+        let slot = word(d, m.slots_at + at * 4)
+        if slot == 0 { break }
+        let id = slot - 1
+        let offset = m.offsets_at + id.to_u64() * 4
+        let from = m.vocab_at + word(d, offset).to_u64()
+        let to = m.vocab_at + word(d, offset + 4).to_u64()
+        if d[from..to] == text { return .Some(id) }
+        at = (at + 1) & mask
+    }
+    .None
+}
+
+/// WordPiece: the longest known start, then the longest known `##` rest. A word
+/// that is too long, or has any unmatched part, is the one id `[UNK]`.
+fn add_word(m: Model, mut s: Split) {
+    let n = s.starts.len()
+    if n == 0 { return }
+    if n > m.max_word_chars {
+        s.ids.push(m.unk_id)
+    } else {
+        s.starts.push(s.word.len())
+        let before = s.ids.len()
+        let from: u64 = 0
+        while from < n {
+            let to = n
+            let found: Option<u32> = .None
+            while to > from {
+                let piece = s.word.view_of()[s.starts[from]..s.starts[to]]
+                // No token is longer than this, so don't hash longer pieces.
+                if piece.len() <= 64 {
+                    if from == 0 {
+                        found = lookup(m, piece)
+                    } else {
+                        s.probe.clear()
+                        s.probe.push_str("##")
+                        s.probe.push_bytes(piece)
+                        found = lookup(m, s.probe.view_of())
+                    }
+                }
+                if found is .Some(_) { break }
+                to -= 1
+            }
+            let .Some(id) = found else {
+                s.ids.truncate(before)
+                s.ids.push(m.unk_id)
+                break
+            }
+            s.ids.push(id)
+            from = to
+        }
+    }
+    s.word.clear()
+    s.starts.clear()
+}
+
+fn add_char(mut s: Split, cp: u32) {
+    s.starts.push(s.word.len())
+    let _ = s.word.push_scalar(cp)
+}
+
+/// Normalizes and splits one stretch of text that holds no special token.
+fn add_part(m: Model, part: [u8], mut s: Split) {
+    if part.is_empty() { return }
+    s.chars.clear()
+    let raw: Vec<u32> = []
+    push_text(mut raw, part)
+    for i in 0..raw.len() { normalize_char(m, raw[i], mut s.chars) }
+    order_marks(m, mut s.chars)
+    for i in 0..s.chars.len() {
+        if s.ids.len() >= m.max_tokens { break }
+        let cp = s.chars[i]
+        let class = class_of(m, cp)
+        if class & SPACE != 0 {
+            add_word(m, mut s)
+        } else if class & PUNCT != 0 {
+            add_word(m, mut s)
+            add_char(mut s, cp)
+            add_word(m, mut s)
+        } else {
+            add_char(mut s, cp)
+        }
+    }
+    add_word(m, mut s)
+}
+
+/// The byte length of the first `max_chars` characters of `text`.
+fn readable(text: [u8], max_chars: u64) -> u64 {
+    let chars: u64 = 0
+    for i in 0..text.len() {
+        // Every byte but a continuation byte starts a character.
+        if text[i] & 0xc0 != 0x80 {
+            if chars == max_chars { return i }
+            chars += 1
+        }
+    }
+    text.len()
+}
+
+/// The word-piece ids of `text`. As in model2vec, only the first `max_tokens`
+/// count, and unknown words are dropped after that.
+pub fn Model.token_ids(m: Model, text: str) -> Vec<u32> {
+    let bytes = std.bytes.of_str(text)
+    let all: [u8] = bytes
+    let src = all[0..readable(all, m.max_chars)]
+    let d: [u8] = m.data
+    let s = Split {
+        ids: [], chars: [], word: std.bytes.Bytes.new(), starts: [],
+        probe: std.bytes.Bytes.new(),
+    }
+    let done: u64 = 0
+    let at: u64 = 0
+    // Special tokens are matched in the raw text, before any normalizing.
+    while at < src.len() {
+        let best: u64 = 0
+        let best_id: u32 = 0
+        for i in 0..m.n_added {
+            let entry = m.added_at + i * 12
+            let from = m.pool_at + word(d, entry + 4).to_u64()
+            let len = word(d, entry + 8).to_u64()
+            if len > best && src[at] == d[from] && len <= src.len() - at && src[at..at + len] == d[from..from + len] {
+                best = len
+                best_id = word(d, entry)
+            }
+        }
+        if best == 0 {
+            at += 1
+        } else {
+            add_part(m, src[done..at], mut s)
+            s.ids.push(best_id)
+            at += best
+            done = at
+        }
+    }
+    add_part(m, src[done..src.len()], mut s)
+    s.ids.truncate(m.max_tokens)
+    let ids: Vec<u32> = []
+    for i in 0..s.ids.len() {
+        if s.ids[i] != m.unk_id { ids.push(s.ids[i]) }
+    }
+    ids
+}

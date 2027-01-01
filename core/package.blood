@@ -1,0 +1,10 @@
+/// Memories, versions, links, merge, Trash and undo. No web code.
+Package {
+    name: "core"
+    src: "."
+    caps: [.Clock, .Fs, .Random, .Stdio]
+    test_caps: [.Env]
+    deps: [
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+}
