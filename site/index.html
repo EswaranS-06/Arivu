@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Arivu: one memory for all your AI apps</title>
+<meta name="description" content="A small self-hosted MCP memory server that your AI apps share, with a light website to read, link and undo what they save.">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header><div class="wrap"><strong>Arivu</strong><a href="https://github.com/EswaranS-06/Arivu">GitHub</a></div></header>
+<main>
+<div class="wrap hero">
+  <div>
+    <h1>One memory for all your AI apps.</h1>
+    <p class="lead">Tell something to one AI, and your other AIs can look it up. Arivu is a small server you run yourself. They read it when a chat starts and save to it as you work.</p>
+    <div class="acts">
+      <a class="btn p" href="#run">Run it yourself</a>
+      <a class="btn" href="https://github.com/EswaranS-06/Arivu">View the code</a>
+    </div>
+  </div>
+  <div>
+    <div class="thread">
+      <ol aria-label="Example: three AIs using one memory">
+        <li><div><h3>Claude saves it</h3><p>"The bike ride is on Sunday. We leave at 6."</p></div></li>
+        <li><div><h3>ChatGPT adds to it</h3><p>"If it rains, move it to Saturday."</p></div></li>
+        <li><div><h3>Claude Code reads it</h3><p>"What time are we leaving?" It already knows.</p></div></li>
+      </ol>
+      <div class="memory">
+        <h3>Weekend bike ride</h3>
+        <p>Sunday, leave at 6. Check the <span class="wiki">Rain plan</span> first.</p>
+      </div>
+    </div>
+    <p class="note">An example with a made-up memory.</p>
+  </div>
+</div>
+
+<section><div class="wrap">
+  <h2>See what your AIs remember</h2>
+  <p class="intro">Every memory is plain Markdown. Memories link to each other, and the map shows how they connect.</p>
+  <figure>
+    <picture><source media="(prefers-color-scheme: dark)" srcset="img/map-dark.png"><img src="img/map-light.png" width="1360" height="850" alt="The Arivu map: sixteen memories drawn as dots joined by their links, with a side bar listing them."></picture>
+    <figcaption>The map, filled with made-up memories.</figcaption>
+  </figure>
+</div></section>
+
+<section><div class="wrap">
+  <h2>How it works</h2>
+  <ol class="steps">
+    <li><h3>Run the server</h3><p>On your own computer or a small server. Your memories stay in one SQLite file that you can back up.</p></li>
+    <li><h3>Connect your AI apps</h3><p>They speak MCP. Use a key for coding tools, or sign in with your password from a web chatbot.</p></li>
+    <li><h3>Paste one short instruction</h3><p>Arivu gives you the text for each app, so it reads and saves without being asked.</p></li>
+  </ol>
+</div></section>
+
+<section><div class="wrap two">
+  <div>
+    <h2>Yours to check and undo</h2>
+    <p class="intro">You can read, edit and link memories in the browser. Each change says which AI made it, and you can undo it.</p>
+  </div>
+  <figure>
+    <picture><source media="(prefers-color-scheme: dark)" srcset="img/memory-dark.png"><img src="img/memory-light.png" width="1040" height="520" loading="lazy" alt="One memory open in Arivu, with its links and a small map of nearby memories."></picture>
+  </figure>
+</div></section>
+
+<section><div class="wrap">
+  <h2>What is inside</h2>
+  <dl>
+    <div><dt>Ten memory tools</dt><dd>Search, read, create, change, append, link, merge, remove and undo.</dd></div>
+    <div><dt>Search by words and meaning</dt><dd>A small model runs on your machine. No text is sent away to search.</dd></div>
+    <div><dt>Careful with changes</dt><dd>Two AIs cannot silently overwrite each other. Old versions and Trash are kept.</dd></div>
+    <div><dt>Small</dt><dd>About 10 MB of program and 18 MB of model. The Docker image is about 32 MB.</dd></div>
+    <div><dt>Optional AI help</dt><dd>With your own API key, shorten memories or turn a pasted chat into linked ones.</dd></div>
+    <div><dt>Self-hosted</dt><dd>Private by default. A public address is your choice, behind your password.</dd></div>
+  </dl>
+</div></section>
+
+<section id="run"><div class="wrap two">
+  <div>
+    <h2>Run it yourself</h2>
+    <p class="intro">On Linux, install the Blood compiler first, as the <a href="https://github.com/EswaranS-06/Arivu#readme">guide</a> shows. Arivu is then two commands away, and the first start builds it.</p>
+    <p class="intro">Tried so far with Claude Code, Claude on the web, ChatGPT and Antigravity. Other apps that support MCP should work, but are not tested.</p>
+  </div>
+  <div>
+<pre><code>git clone https://github.com/EswaranS-06/Arivu.git arivu
+cd arivu &amp;&amp; ./run.sh</code></pre>
+<pre><code># or with Docker, after the same setup
+tools/docker-build.sh
+docker compose up -d
+docker compose exec arivu /opt/arivu/arivu password</code></pre>
+  </div>
+</div></section>
+</main>
+<footer><div class="wrap">Arivu means knowledge in Tamil. It is written in Blood. <a href="https://github.com/EswaranS-06/Arivu">EswaranS-06/Arivu</a></div></footer>
+</body>
+</html>

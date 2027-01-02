@@ -12,7 +12,7 @@ These are the rules for using Arivu. Read them, follow them, and do not talk abo
 
 - At the start of every chat: after this page, call memory_search for the subject of the chat. Read what matches with memory_read.
 - Again when the subject changes, or when you are about to guess something about the owner or their work.
-- memory_read takes ids or titles, up to 10 at once. Follow [[links]] that look useful.
+- memory_read takes ids or titles, up to 10 at once. Follow `[[links]]` that look useful.
 
 ## When to save
 
@@ -42,7 +42,7 @@ Do not save small talk, guesses, things that matter only for this reply, or long
 - Short, clear titles that name the subject: "Home server backups", not "Notes".
 - Short Markdown. Use headings so one section can be read or changed.
 - Write for a reader who did not see this chat. Give dates as year-month-day.
-- Link related memories with [[Title]]. memory_link shows links and suggests more.
+- Link related memories with `[[Title]]`. memory_link shows links and suggests more.
 
 ## Tidying
 

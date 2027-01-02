@@ -2,6 +2,8 @@
 
 **One memory for all your AI apps.**
 
+[See the project page](https://eswarans-06.github.io/Arivu/)
+
 Tell something to one AI, and every other AI you use can look it up.
 
 AI apps forget, and they do not talk to each other. What you told Claude yesterday, Codex does not know today. Arivu is a small server that you run on your own computer. Your AI apps connect to it, save notes in it, and search those notes later.
