@@ -2,12 +2,10 @@
 
 Last updated: 2 January 2027
 
-**Now:** stage 5 (web chatbots) is built and `./check.sh` passes; it is not tried with the real Claude or ChatGPT and is not committed. See "Stage 5" below. Stages 0, 1 and 2 are done. Stage 3 (search and links) is built and `./check.sh` passes. The pages that show suggestions and the dashed lines are website work and are not covered here.
-**Next:** the owner restarts the server with the new build and tries search and suggestions. On branch `arivu-api`: add a Gemini key under Settings and press Test.
+**Now:** stages 0 to 6 are built on branch `arivu-api` and `./check.sh` passes. The server runs as the user service `arivu` with a nightly backup. Not tried: a real AI provider key, real ChatGPT or Claude web, a Cloudflare Tunnel, a reboot.
+**Next (owner):** add the Gemini key under Settings and press Test; try the website on a phone; choose a public address and follow `docs/TUNNEL.md` if web chatbots are wanted.
 
 **Address:** port 9010. The owner asked for 9000, but another app on the server uses it. Test over the private Tailscale network first. Cloudflare Tunnel comes later, in stage 5.
-
-**Stage 6:** built on 2 January 2027 and `./check.sh` passes; see "Stage 6: finish" below. Next for the lead: install the service with `tools/install-service.sh`.
 
 **Guides for users:** `README.md`, and `docs/INSTALL.md`, `CONNECT.md`, `USING.md`, `BACKUP.md`, `TROUBLESHOOTING.md`, `DEVELOPING.md`. Their commands were followed from an empty Debian 13 machine on 1 January 2027. Update them when a command, message or stage changes, and change the branch name in the README when `arivu-new` becomes `main`.
 
@@ -19,7 +17,7 @@ Last updated: 2 January 2027
 - [x] 3 Search and links (built; waiting for the owner)
 - [ ] 4 Website
 - [ ] 5 Web chatbots (built; waiting for a public address and the real apps)
-- [ ] 6 Finish (built and measured; the real service is not installed yet, and the final review is open)
+- [ ] 6 Finish (built and measured; service installed on 2 January 2027; waiting for the owner)
 
 ## Stage 1: memory core
 
