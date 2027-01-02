@@ -4,9 +4,6 @@ namespace app
 const DEFAULT_BIND: str = "127.0.0.1:9010"
 const DEFAULT_STATE: str = "./state"
 const DEFAULT_SITE: str = "./web/site"
-/// The script that sends text to the model machine, and its settings.
-const DEFAULT_COMPACT_CMD: str = "./tools/model/send.sh"
-const DEFAULT_COMPACT_ENV: str = "./.env"
 /// The model file, from the state folder.
 const MODEL_NAME: str = "model/arivu-embed-v1.bin"
 
@@ -14,7 +11,7 @@ const MODEL_NAME: str = "model/arivu-embed-v1.bin"
 @derive(Copy, Eq, Show)
 struct Bind { addr: u32, port: u16 }
 
-struct Settings { bind: Bind, bind_text: str, state: str, site: str, https: bool, hosts: Vec<str>, model: str, compact_cmd: str, compact_env: str }
+struct Settings { bind: Bind, bind_text: str, state: str, site: str, https: bool, hosts: Vec<str>, model: str }
 
 /// A setting that cannot be used. `message` tells the owner what to change.
 struct BadSetting { message: str }
@@ -48,7 +45,7 @@ fn host_list(text: str) -> Vec<str> {
     hosts
 }
 
-/// Reads `ARIVU_BIND`, `ARIVU_STATE`, `ARIVU_SITE`, `ARIVU_HTTPS`, `ARIVU_HOST`, `ARIVU_MODEL`, `ARIVU_COMPACT_CMD` and `ARIVU_COMPACT_ENV`, and creates the state folder if it is missing.
+/// Reads `ARIVU_BIND`, `ARIVU_STATE`, `ARIVU_SITE`, `ARIVU_HTTPS`, `ARIVU_HOST` and `ARIVU_MODEL`, and creates the state folder if it is missing.
 fn load_settings() -> Settings needs { std.sys.Env, std.sys.Fs } fails { BadSetting } {
     let bind_text = std.sys.Env.var("ARIVU_BIND") ?? DEFAULT_BIND.clone()
     let bind = parse_bind(bind_text)?
@@ -61,9 +58,7 @@ fn load_settings() -> Settings needs { std.sys.Env, std.sys.Fs } fails { BadSett
     let hosts = host_list(std.sys.Env.var("ARIVU_HOST") ?? "")
     let state = load_state()?
     let model = std.sys.Env.var("ARIVU_MODEL") ?? std.path.join(state, MODEL_NAME)
-    let compact_cmd = std.sys.Env.var("ARIVU_COMPACT_CMD") ?? DEFAULT_COMPACT_CMD.clone()
-    let compact_env = std.sys.Env.var("ARIVU_COMPACT_ENV") ?? DEFAULT_COMPACT_ENV.clone()
-    Settings { bind, bind_text, state, site, https, hosts, model, compact_cmd, compact_env }
+    Settings { bind, bind_text, state, site, https, hosts, model }
 }
 
 /// The key commands need only this, so a bad address does not stop them.

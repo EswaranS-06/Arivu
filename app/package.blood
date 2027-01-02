@@ -15,6 +15,8 @@ Package {
         Dep { name: "mcp.http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "jsonrpc", source: .Blood }
         Dep { name: "ratelimit", source: .Blood }
+        // AWS-LC, audited: only `arivu model-call` uses it, for https.
+        Dep { name: "tls.awslc", source: .Blood, allow_ffi: true, caps: [.Fs, .Random] }
     ]
     test_caps: [.Env]
     test_deps: [

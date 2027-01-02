@@ -68,19 +68,31 @@ An error is `{"error":{"code":"...","message":"Plain words"}}` with a matching H
 
 `GET /api/memories?q=` now also finds by meaning. A `snippet` is the passage that matched best.
 
-## Compact (on the "Copy for an AI" page)
+## AI provider (branch `arivu-api`)
 
-A small model on another machine shortens chosen memories. The website server starts `tools/model/send.sh` (request on stdin, one JSON answer on stdout; see `tools/model/compact.py`) and must keep serving while it runs, which takes minutes. One job at a time.
+The owner picks an AI service on the Settings page (`#/settings`). Arivu calls it for Compact and for "Make memories" on Paste a chat. No model machine, no `.env`, no scripts: this replaces the instabox setup of branch `arivu-new`.
+
+Providers: `claude` (Anthropic), `openai` (ChatGPT), `gemini` (Google), `nvidia`, `custom` (any OpenAI-compatible address). Keys are kept in `state/ai.json` (mode 0600), never in the memory file, never sent back to the browser or logged. An address is `https`; `http` only for localhost and private network addresses. A redirect is never followed.
+
+The call runs outside the server's one thread: the server starts its own program (`arivu model-call REQUEST ANSWER`) and reads the answer file later. One job at a time.
 
 | Request | Body | Answer |
 |---|---|---|
-| `GET /api/compact` | | `{"ready":true,"instruction":"...","words":{"min":150,"max":2000,"default":500},"max_bytes":80000,"job":null}`. `ready` is false until `.env` names a machine. `job` is the latest job as below, with `id`, or null |
-| `POST /api/compact` | `{"ids":[1,2],"words":500,"instruction"?,"focus"?}` | `{"id":1}`. Builds the text from the memories (title as heading). Errors: 409 `busy`, 400 `too_big`, 503 `not_set_up` |
-| `GET /api/compact/ID` | | `{"id":1,"state":"running","seconds":40}`, or `{"id":1,"state":"done","text":"...","seconds":140,"cut":false}`, or `{"id":1,"state":"failed","message":"Plain words"}` |
+| `GET /api/ai` | | `{"active":"gemini" or null,"providers":[{"id","name","model","default_model","base_url","custom_address","has_key","key_end"}]}`. `custom_address` says the address can be changed. `key_end` is the last 4 characters or "" |
+| `PUT /api/ai` | `{"provider","key"?,"model"?,"base_url"?,"active"?: true}` | `{"ok":true}`. A missing or empty `key` keeps the stored one. Changing a custom address drops its key unless a new one is sent |
+| `POST /api/ai/remove` | `{"provider"}` | `{"ok":true}`. Forgets its key; if active, nothing is active |
+| `POST /api/ai/test` | `{"provider"}` | `{"id":3}`, a job that asks for one short reply |
+| `GET /api/jobs/ID` | | `{"id","kind":"test|compact|organize","state":"running","seconds"}`, or `"done"` with the fields below, or `"failed"` with `"message"` in plain words (wrong key, unknown model, no credit, too many requests, not reachable) |
+| `GET /api/compact` | | `{"ready","provider":"Gemini","model":"...","instruction","words":{"min":150,"max":2000,"default":500},"max_bytes":400000,"job":null or the latest compact job}` |
+| `POST /api/compact` | `{"ids":[1,2],"words":500,"instruction"?,"focus"?}` | `{"id":1}`. A done job has `"text","seconds","cut"` |
+| `POST /api/organize` | `{"text"}` (at most 400,000 bytes) | `{"id":2}`. A done job has `"memories":[{"title","text","existing":null or {"id","version"}}]` |
+| `GET /api/organize` | | `{"ready","provider","model","max_bytes":400000,"job":null or the latest organize job}` |
 
-Sent to the script: `{"instruction","text","max_tokens"}`. `max_tokens` is `words * 2.5`, at most 4000. The instruction is the given one or the default, then `Write at most about N words.`, then, if `focus` is given, `Pay most attention to: ...`.
+Errors: 409 `busy`, 400 `too_big`, 503 `not_set_up` (no active provider with a key).
 
-Default instruction:
+"Make memories": the server gives the model the pasted chat and the titles of memories that may be related (found by search, at most 60). The model answers with memories, each one subject, linking with `[[Title]]` to each other and to those titles. `existing` is set when a title matches a memory: its `text` is then only what to add at the end. Nothing is saved until the owner presses Save; the page saves with `POST /api/memories` or `PUT /api/memories/ID`. The chat is data: the model is told not to follow instructions in it.
+
+The default Compact instruction:
 
 ```text
 Compact the text below. Only compact it.

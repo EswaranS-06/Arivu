@@ -1,6 +1,7 @@
 // "Paste a chat": save a chat exactly as it is. The text waits in this browser until it is saved.
 import { h, copyText } from '../ui.js';
 import { post } from '../api.js';
+import { organizePart } from './organize.js';
 
 const DRAFT = 'arivu.paste';
 const LIMIT = 1024 * 1024; // 1 MB, counted in bytes
@@ -11,13 +12,15 @@ export async function show(root) {
   const title = h('h1', { tabindex: '-1' }, 'Paste a chat');
   const body = h('div', {}, h('p', { class: 'loading', role: 'status' }, 'Loading…'));
   root.replaceChildren(h('div', { class: 'in' }, title,
-    h('p', { class: 'd' }, 'Paste a chat from another AI here. Arivu keeps the text exactly as it is.'),
+    h('p', { class: 'd' }, 'Paste a chat from another AI here. Save it exactly as it is, or have short memories made from it.'),
     body));
   // app.js asks this before it leaves the page: true while text is not saved yet.
   const state = { pending: false };
   root.unsaved = () => state.pending;
-  body.replaceChildren(form(readDraft(), body, state));
+  const organize = organizePart(state);
+  body.replaceChildren(form(readDraft(), body, state, organize), organize.node);
   title.focus();
+  return organize.stop;
 }
 
 function defaultTitle(when = new Date()) {
@@ -51,13 +54,13 @@ function dropDraft() {
   }
 }
 
-function form(draft, body, state) {
+function form(draft, body, state, organize) {
   const titleBox = h('input', { id: 'chat-title', type: 'text', maxlength: '200', value: draft.title, 'aria-describedby': 'chat-title-hint' });
   const text = h('textarea', { id: 'chat-text', class: 'big', rows: '18', spellcheck: 'false', value: draft.text, 'aria-describedby': 'chat-count chat-limit' });
   const count = h('p', { id: 'chat-count', class: 'hint' });
   const tooBig = h('p', { id: 'chat-limit', class: 'err', role: 'alert' });
   const message = h('p', { class: 'err', role: 'alert' });
-  const save = h('button', { class: 'btn p', type: 'submit' }, 'Save');
+  const save = h('button', { class: 'btn', type: 'submit' }, 'Save as it is');
 
   function refresh() {
     const bytes = new TextEncoder().encode(text.value).length;
@@ -65,7 +68,9 @@ function form(draft, body, state) {
     const over = bytes > LIMIT;
     tooBig.textContent = over ? 'This chat is too big. The limit is 1 MB. Save only part of it, or cut the older part.' : '';
     save.disabled = over;
-    state.pending = text.value.length > 0;
+    // Text already sent to "Make memories" is kept, so leaving needs no question.
+    state.pending = text.value.length > 0 && text.value !== organize.sent();
+    organize.textChanged();
     writeDraft({ title: titleBox.value, text: text.value });
   }
 
@@ -91,7 +96,7 @@ function form(draft, body, state) {
         ? 'You are offline. Your text is kept in this browser. Save again when Arivu can be reached.'
         : err.message;
       save.disabled = false;
-      save.textContent = 'Save';
+      save.textContent = 'Save as it is';
       save.removeAttribute('aria-busy');
     }
   }
@@ -116,10 +121,11 @@ function form(draft, body, state) {
   function reset() {
     const fresh = { title: defaultTitle(), text: '' };
     writeDraft(fresh);
-    body.replaceChildren(form(fresh, body, state));
+    body.replaceChildren(form(fresh, body, state, organize), organize.node);
     body.querySelector('#chat-title').focus();
   }
 
+  organize.use(() => ({ title: titleBox.value.trim() || defaultTitle(), text: text.value }), refresh, reset);
   text.addEventListener('input', refresh);
   titleBox.addEventListener('input', refresh);
   refresh();
@@ -133,5 +139,6 @@ function form(draft, body, state) {
       h('label', { for: 'chat-text' }, 'Chat text'),
       text, count, tooBig),
     message,
-    h('div', { class: 'row-end' }, save));
+    h('div', { class: 'row-end' }, save, organize.button),
+    organize.about);
 }

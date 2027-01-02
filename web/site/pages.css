@@ -75,3 +75,43 @@ textarea.big { min-height: 320px; font-size: 14px; line-height: 1.6; }
 @media (max-width: 720px) { .compact .hint a { display: inline-flex; align-items: center; min-height: 44px; } }
 .compact .outcome { margin-top: 20px; }
 .compact .outcome h3 { margin-top: 0; }
+
+/* Settings: the AI provider */
+.narrow-in { max-width: 620px; }
+.narrow-in h2 { margin-top: 24px; }
+.now { font-weight: 550; }
+.providers { border: 0; padding: 0; margin: 0 0 20px; min-width: 0; }
+.providers legend { font-size: 13px; font-weight: 500; padding: 0; margin: 0 0 6px; }
+.provider { display: flex; align-items: center; gap: 12px; min-height: 44px; padding: 0 12px; border: 1px solid var(--line); border-top-width: 0; cursor: pointer; }
+.providers legend + .provider { border-top-width: 1px; border-radius: 6px 6px 0 0; }
+.provider:last-child { border-radius: 0 0 6px 6px; }
+.provider:hover { background: var(--hover); }
+.provider:has(:checked) { background: var(--side); }
+.provider .name { flex: 1; min-width: 0; font-weight: 550; }
+.provider .state { color: var(--soft); font-size: 13px; }
+.buttons { display: flex; gap: 8px; flex-wrap: wrap; }
+.buttons .danger { margin-left: auto; }
+.result { margin: 10px 0 0; }
+.result:empty { margin: 0; }
+.result.ok { color: var(--ok); }
+.provider-form .hint { margin: 2px 0 0; font-weight: 400; }
+.provider-form > .hint { margin-top: 10px; }
+
+/* Paste a chat: Make memories */
+.organize { margin-top: 24px; }
+.organize section { border-top: 1px solid var(--line); padding-top: 24px; }
+.organize section > .hint { margin: 0 0 12px; }
+.proposals { list-style: none; margin: 0 0 12px; padding: 0; }
+.proposals li { border-bottom: 1px solid var(--line); padding: 8px 0; }
+.tick { display: inline-flex; align-items: center; gap: 12px; min-height: 44px; cursor: pointer; }
+.mark { font-size: 13px; color: var(--soft); overflow-wrap: anywhere; }
+.proposals .what { padding-left: 28px; }
+.kept { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; margin: 0; min-height: 44px; overflow-wrap: anywhere; }
+.saved-chat:empty { margin: 0; }
+@media (max-width: 720px) {
+  .proposals .what { padding-left: 0; }
+  .buttons .btn { flex: 1; }
+  .buttons .danger { margin-left: 0; }
+  .provider-form .hint a, .saved-chat a, .kept a { display: inline-flex; align-items: center; min-height: 44px; }
+  #organize-about a { padding: 14px 0; }
+}

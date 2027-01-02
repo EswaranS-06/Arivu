@@ -11,5 +11,6 @@
 <symbol id="theme" viewBox="0 0 16 16"><path d="M13 9.500A5.500 5.500 0 1 1 6.500 3a4.500 4.500 0 0 0 6.500 6.500z"/></symbol>
 <symbol id="file" viewBox="0 0 16 16"><path d="M4 2.500h5l3 3v8H4zM9 2.500v3h3"/></symbol>
 <symbol id="out" viewBox="0 0 16 16"><path d="M6.500 2.500h-3v11h3M10 5l3 3-3 3M13 8H6.500"/></symbol>
+<symbol id="settings" viewBox="0 0 16 16"><path d="M2.500 5h6M11.500 5h2M2.500 11h2M7.500 11h6"/><circle cx="10" cy="5" r="1.500"/><circle cx="6" cy="11" r="1.500"/></symbol>
 <symbol id="more" viewBox="0 0 16 16"><path d="M3 4h10M3 8h10M3 12h10"/></symbol>
 </svg>

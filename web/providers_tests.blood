@@ -1,0 +1,123 @@
+namespace web
+
+/// A made-up key, long enough to be scrubbed by its ends.
+const FAKE_KEY: str = "sk-FAKE-abcdef-0123456789-wxyz"
+
+fn a_task(id: str, wants_json: bool) -> Task {
+    let c = chosen(Settings { active: "", providers: [Saved { id: id.clone(), key: FAKE_KEY.clone(), model: if id == "custom" { "m" } else { "" }, base_url: if id == "custom" { "http://127.0.0.1:1/v1/" } else { "" } }] }, id)
+    match c {
+        .Some(found) => task_for(found, "Be short.", "hello", 100, wants_json, 60)
+        .None => Task { provider: "", base_url: "", model: "", key: "", instruction: "", text: "", max_tokens: 0, json: false, seconds: 0 }
+    }
+}
+
+fn header_of(w: Wire, name: str) -> str {
+    for i in 0..w.headers.len() {
+        if w.headers[i].name == name { return w.headers[i].value.clone() }
+    }
+    ""
+}
+
+test "each service is asked in its own form, with the key in a header only" {
+    let claude = wire(a_task("claude", false))
+    assert claude.url == "https://api.anthropic.com/v1/messages"
+    assert header_of(claude, "x-api-key") == FAKE_KEY && header_of(claude, "anthropic-version") == "2023-06-01"
+    assert claude.body == "{\"model\":\"claude-haiku-5-5\",\"max_tokens\":100,\"system\":\"Be short.\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]}"
+
+    let openai = wire(a_task("openai", false))
+    assert openai.url == "https://api.openai.com/v1/chat/completions"
+    assert header_of(openai, "Authorization") == "Bearer $FAKE_KEY"
+    assert openai.body == "{\"model\":\"gpt-6-luna\",\"messages\":[{\"role\":\"system\",\"content\":\"Be short.\"},{\"role\":\"user\",\"content\":\"hello\"}],\"max_completion_tokens\":100}"
+    assert wire(a_task("openai", true)).body.contains("\"response_format\":{\"type\":\"json_object\"}")
+
+    let gemini = wire(a_task("gemini", true))
+    assert gemini.url == "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent"
+    assert header_of(gemini, "x-goog-api-key") == FAKE_KEY
+    assert gemini.body == "{\"systemInstruction\":{\"parts\":[{\"text\":\"Be short.\"}]},\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hello\"}]}],\"generationConfig\":{\"maxOutputTokens\":100,\"responseMimeType\":\"application/json\"}}"
+    assert !wire(a_task("gemini", false)).body.contains("responseMimeType")
+
+    let nvidia = wire(a_task("nvidia", true))
+    assert nvidia.url == "https://integrate.api.nvidia.com/v1/chat/completions"
+    assert nvidia.body.contains("\"max_tokens\":100,\"stream\":false") && !nvidia.body.contains("response_format")
+    assert wire(a_task("custom", false)).url == "http://127.0.0.1:1/v1/chat/completions"
+
+    for id in ["claude", "openai", "gemini", "nvidia", "custom"] {
+        let w = wire(a_task(id, false))
+        assert !w.url.contains(FAKE_KEY) && !w.body.contains(FAKE_KEY)
+    }
+}
+
+fn read(id: str, status: u16, body: str) -> Outcome {
+    read_reply(a_task(id, false), status, std.bytes.of_str(body).view_of())
+}
+
+fn text_of(outcome: Outcome) -> str {
+    match outcome {
+        .Answer { text, cut } => if cut { "cut:$text" } else { "ok:$text" }
+        .Problem { message } => "no:$message"
+    }
+}
+
+test "Claude's replies are read, thinking left out" {
+    let good = "{\"type\":\"message\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"x\"},{\"type\":\"text\",\"text\":\"OK\"}],\"stop_reason\":\"end_turn\"}"
+    assert text_of(read("claude", 200, good)) == "ok:OK"
+    assert text_of(read("claude", 200, "{\"content\":[{\"type\":\"text\",\"text\":\"- a\"}],\"stop_reason\":\"max_tokens\"}")) == "cut:- a"
+    assert text_of(read("claude", 200, "{\"content\":[{\"type\":\"thinking\",\"thinking\":\"\"}],\"stop_reason\":\"max_tokens\"}")) == "no:$USED_UP"
+    assert text_of(read("claude", 200, "{\"content\":[],\"stop_reason\":\"refusal\"}")) == "no:$BLOCKED"
+    assert text_of(read("claude", 200, "{\"content\":[],\"stop_reason\":\"end_turn\"}")) == "no:$NOTHING"
+    assert text_of(read("claude", 401, "{\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"invalid x-api-key\"}}")).contains("key was not accepted")
+    assert text_of(read("claude", 400, "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Your credit balance is too low\"}}")).contains("no credit")
+    assert text_of(read("claude", 529, "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}")).contains("HTTP 529")
+}
+
+test "Chat Completions replies are read" {
+    assert text_of(read("openai", 200, "{\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"OK\",\"refusal\":null},\"finish_reason\":\"stop\"}]}")) == "ok:OK"
+    assert text_of(read("openai", 200, "{\"choices\":[{\"message\":{\"content\":\"\"},\"finish_reason\":\"length\"}]}")) == "no:$USED_UP"
+    assert text_of(read("openai", 200, "{\"choices\":[{\"message\":{\"content\":null,\"refusal\":\"I cannot.\"},\"finish_reason\":\"stop\"}]}")) == "no:$BLOCKED"
+    assert text_of(read("openai", 200, "{\"choices\":[{\"message\":{\"content\":\"a\"},\"finish_reason\":\"content_filter\"}]}")) == "no:$BLOCKED"
+    assert text_of(read("nvidia", 200, "{\"choices\":[{\"message\":{\"content\":null,\"reasoning_content\":\"hm\"},\"finish_reason\":\"length\"}]}")) == "no:$USED_UP"
+    assert text_of(read("custom", 200, "{\"choices\":[{\"message\":{\"content\":\"<think>hm</think>\\n- a\"},\"finish_reason\":\"stop\"}]}")) == "ok:- a"
+    assert text_of(read("custom", 200, "{\"choices\":[{\"message\":{\"content\":\"<think>hm\"},\"finish_reason\":\"length\"}]}")) == "no:$USED_UP"
+    assert text_of(read("openai", 429, "{\"error\":{\"message\":\"You exceeded your current quota\",\"type\":\"insufficient_quota\",\"code\":\"credit_balance_exhausted\"}}")).contains("no credit")
+    assert text_of(read("openai", 429, "{\"error\":{\"message\":\"Rate limit reached\",\"code\":\"rate_limit_exceeded\"}}")).contains("Too many requests")
+    assert text_of(read("openai", 404, "{\"error\":{\"message\":\"no such model\",\"code\":\"model_not_found\"}}")).contains("does not know the model \"gpt-6-luna\"")
+    assert text_of(read("custom", 302, "")).contains("does not follow")
+    for broken in ["", "no", "[]", "{}", "{\"choices\":[]}", "{\"choices\":[{}]}", "{\"choices\":[1]}"] {
+        assert text_of(read("custom", 200, broken)) == "no:$UNREADABLE"
+    }
+}
+
+test "Gemini's replies are read, blocks and thoughts included" {
+    let good = "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hm\",\"thought\":true},{\"text\":\"O\"},{\"text\":\"K\",\"thoughtSignature\":\"x\"}],\"role\":\"model\"},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"thoughtsTokenCount\":3}}"
+    assert text_of(read("gemini", 200, good)) == "ok:OK"
+    assert text_of(read("gemini", 200, "{\"candidates\":[{\"content\":{\"role\":\"model\"},\"finishReason\":\"MAX_TOKENS\"}]}")) == "no:$USED_UP"
+    assert text_of(read("gemini", 200, "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"a\"}]},\"finishReason\":\"MAX_TOKENS\"}]}")) == "cut:a"
+    assert text_of(read("gemini", 200, "{\"candidates\":[{\"finishReason\":\"SAFETY\"}]}")) == "no:$BLOCKED"
+    assert text_of(read("gemini", 200, "{\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}")) == "no:$BLOCKED"
+    let bad_key = "{\"error\":{\"code\":400,\"message\":\"API key not valid. Please pass a valid API key.\",\"status\":\"INVALID_ARGUMENT\",\"details\":[{\"reason\":\"API_KEY_INVALID\"}]}}"
+    assert text_of(read("gemini", 400, bad_key)).contains("key was not accepted")
+    assert text_of(read("gemini", 401, "{\"error\":{\"code\":\"authentication\",\"message\":\"bad\"}}")).contains("key was not accepted")
+    assert text_of(read("gemini", 429, "{\"error\":{\"code\":429,\"status\":\"RESOURCE_EXHAUSTED\",\"message\":\"quota\"}}")).contains("Too many requests")
+}
+
+test "a key a service repeats is taken out, whole or by its ends" {
+    let echoed = "{\"error\":{\"message\":\"bad field near $FAKE_KEY and sk-FAK***wxyz here\"}}"
+    let said = text_of(read("custom", 422, echoed))
+    assert !said.contains(FAKE_KEY) && !said.contains("sk-FAK") && said.contains("[key]") && said.contains("here")
+    let answer = text_of(read("custom", 200, "{\"choices\":[{\"message\":{\"content\":\"it is $FAKE_KEY\"},\"finish_reason\":\"stop\"}]}"))
+    assert answer == "ok:it is [key]"
+    assert !outcome_json(read("custom", 422, echoed)).contains(FAKE_KEY)
+}
+
+test "a reply with very many blocks is read in one pass" {
+    let claude = "{\"content\":["
+    let gemini = "{\"candidates\":[{\"content\":{\"parts\":["
+    for i in 0..100000 {
+        claude.push("{\"type\":\"text\",\"text\":\"a\"},")
+        gemini.push("{\"text\":\"a\"},")
+    }
+    claude.push("1],\"stop_reason\":\"end_turn\"}")
+    gemini.push("1]},\"finishReason\":\"STOP\"}]}")
+    assert text_of(read("claude", 200, claude)).len() == 100003
+    assert text_of(read("gemini", 200, gemini)).len() == 100003
+}

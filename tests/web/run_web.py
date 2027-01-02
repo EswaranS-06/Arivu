@@ -5,7 +5,7 @@ python3 -I tests/web/run_web.py BINARY
 
 Standard library only. Uses a random port and a temporary state folder.
 """
-import gzip, http.client, json, os, pty, select, shutil, socket, sqlite3, subprocess, sys, tempfile, time
+import gzip, http.client, http.server, json, os, pty, select, shutil, socket, sqlite3, ssl, subprocess, sys, tempfile, threading, time
 
 PASSWORD = "correct horse battery"  # FAKE, made up for tests
 NEW_PASSWORD = "another long password"  # FAKE, made up for tests
@@ -32,9 +32,7 @@ port = free_port()
 env = dict(os.environ, ARIVU_STATE=state, ARIVU_SITE=site, ARIVU_BIND="127.0.0.1:%d" % port)
 env.pop("ARIVU_HTTPS", None)
 env["ARIVU_HOST"] = "arivu.test, Box.tail0.ts.net"
-# "Compact" always gets a stand-in here: never the real script or settings.
-fake, model_env, box = (os.path.join(root, n) for n in ("fake-send", "model.env", "fake-box"))
-env["ARIVU_COMPACT_CMD"], env["ARIVU_COMPACT_ENV"] = fake, model_env
+answers = []
 log = open(os.path.join(root, "server.log"), "w+b")
 
 
@@ -98,6 +96,7 @@ def send(method, path, body=None, headers=None, cookie=None, raw=None):
     r = c.getresponse()
     got = {k.lower(): v for k, v in r.getheaders()}
     answer = r.read()
+    answers.append(answer)
     c.close()
     return r.status, got, answer
 
@@ -542,74 +541,136 @@ def suggestions():
         api("POST", "/api/memories/%d/purge" % one)
 
 
-FAKE = """#!/usr/bin/env python3
-import json, os, sys, time
-box = %r
-def note(name, data):
-    with open(os.path.join(box, name), "wb") as f:
-        f.write(data)
-request = sys.stdin.buffer.read()
-with open(os.path.join(box, "mode")) as f:
-    mode = f.read()
-parents, pid = [], os.getppid()
-while pid > 1 and len(parents) < 4:
-    with open("/proc/%%d/cmdline" %% pid, "rb") as f:
-        parents.append(f.read().decode("utf-8", "replace"))
-    with open("/proc/%%d/stat" %% pid) as f:
-        pid = int(f.read().rsplit(") ", 1)[1].split()[1])
-with open("/proc/self/status") as f:
-    blocked = [line.split()[1] for line in f if line.startswith("SigBlk")][0]
-fds = []
-for n in os.listdir("/proc/self/fd"):
-    try:
-        fds.append(os.readlink("/proc/self/fd/" + n))
-    except OSError:
-        pass
-note("seen.json", json.dumps({"argv": sys.argv, "parents": parents, "blocked": blocked, "fds": fds}).encode())
-note("request.json", request)
-if mode == "slow":
-    for _ in range(600):
-        if os.path.exists(os.path.join(box, "go")):
-            break
-        time.sleep(0.05)
-if mode in ("slow", "ok"):
-    print(json.dumps({"ok": True, "text": "- short\\n- <b>\u0ba4</b>", "cut": mode == "ok", "seconds": 1}))
-elif mode == "fail":
-    print(json.dumps({"ok": False, "error": "Could not reach the model machine."}))
-elif mode == "bad":
-    print("Traceback: quokka secret")
-elif mode == "crash":
-    sys.exit(3)
-elif mode == "deep":
-    sys.stdout.write("[" * 400000)
-elif mode == "huge":
-    sys.stdout.write('{"ok":true,"text":"' + "a" * 5000000 + '"}')
-"""
+KEY = "sk-FAKE-quetzal-0123456789-wxyz"  # FAKE, made up for tests
 HOSTILE = "quokka $(touch PWNED) `touch PWNED`; touch PWNED ' \" \\ | & > PWNED\n-rf * $HOME \u0001 தமிழ்"
+# What the stand-in AI service does, and what it saw.
+provider = {"mode": "ok", "text": "- short\n- <b>\u0ba4</b>", "seen": [], "go": threading.Event(), "elsewhere": 0}
 
 
-def fake_mode(mode):
-    with open(os.path.join(box, "mode"), "w") as f:
-        f.write(mode)
-    for name in ["go", "seen.json", "request.json"]:
-        if os.path.exists(os.path.join(box, name)):
-            os.remove(os.path.join(box, name))
-
-
-def seen(name):
-    path = os.path.join(box, name)
-    for _ in range(300):
+def processes():
+    """(command line, open files) of every `model-call` process."""
+    found = []
+    for pid in os.listdir("/proc"):
         try:
-            with open(path, "rb") as f:
-                return json.loads(f.read())
+            with open("/proc/%s/cmdline" % pid, "rb") as f:
+                words = f.read().decode("utf-8", "replace").split("\0")
+            if "model-call" not in words or not any(w.startswith(state) for w in words):
+                continue
+            if words[0] == "timeout" or words[0].endswith("/timeout"):
+                continue
+            files = []
+            for n in os.listdir("/proc/%s/fd" % pid):
+                try:
+                    files.append(os.readlink("/proc/%s/fd/%s" % (pid, n)))
+                except OSError:
+                    pass
+            with open("/proc/%s/status" % pid) as f:
+                blocked = [line.split()[1] for line in f if line.startswith("SigBlk")][0]
+            found.append((words, files, int(blocked, 16)))
         except (OSError, ValueError):
-            time.sleep(0.02)
-    raise AssertionError("the script did not run: " + name)
+            pass
+    return found
+
+
+class Provider(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def reply(self, status, body, headers=()):
+        data = body if isinstance(body, bytes) else json.dumps(body).encode()
+        try:
+            self.send_response(status)
+            for name, value in headers:
+                self.send_header(name, value)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        except OSError:
+            pass  # the caller gave up, as it should on a huge answer
+
+    def do_GET(self):
+        provider["elsewhere"] += 1
+        self.reply(200, {})
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        if self.path == "/elsewhere":
+            provider["elsewhere"] += 1
+            return self.reply(200, {})
+        mode = provider["mode"]
+        provider["seen"].append({"path": self.path, "auth": self.headers["Authorization"], "body": json.loads(body),
+                                 "processes": processes()})
+        if mode == "slow":
+            provider["go"].wait(30)
+
+        def answer(text, reason="stop"):
+            return {"choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": reason}]}
+
+        if mode in ("ok", "slow"):
+            self.reply(200, answer(provider["text"]))
+        elif mode == "cut":
+            self.reply(200, answer(provider["text"], "length"))
+        elif mode == "used up":
+            self.reply(200, answer("", "length"))
+        elif mode == "401":
+            self.reply(401, {"error": {"message": "Incorrect API key provided: " + KEY}})
+        elif mode == "400":
+            self.reply(400, {"error": {"message": "bad request from " + self.headers["Authorization"]}})
+        elif mode == "404":
+            self.reply(404, {"error": {"message": "no model", "code": "model_not_found"}})
+        elif mode == "429":
+            self.reply(429, {"error": {"message": "slow down", "code": "rate_limit_exceeded"}})
+        elif mode == "credit":
+            self.reply(429, {"error": {"message": "quota", "type": "insufficient_quota"}})
+        elif mode == "500":
+            self.reply(500, b"Traceback: secret")
+        elif mode == "broken":
+            self.reply(200, b'{"choices":[{"message":')
+        elif mode == "deep":
+            self.reply(200, b"[" * 400000)
+        elif mode == "huge":
+            self.reply(200, answer("a" * 5000000))
+        elif mode == "gone":
+            self.close_connection = True
+        elif mode == "redirect":
+            self.reply(307, {}, [("Location", "http://127.0.0.1:%d/elsewhere" % self.server.server_port)])
+
+
+def serve_provider(cert=None):
+    class Quiet(http.server.ThreadingHTTPServer):
+        daemon_threads = True
+
+        def handle_error(self, *args):
+            pass
+
+    s = Quiet(("127.0.0.1", 0), Provider)
+    if cert:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(*cert)
+        s.socket = context.wrap_socket(s.socket, server_side=True)
+    threading.Thread(target=s.serve_forever, daemon=True).start()
+    return s
+
+
+def mode(name, text=None):
+    provider["mode"], provider["seen"] = name, []
+    provider["go"] = threading.Event()
+    if text is not None:
+        provider["text"] = text
+
+
+def arrived():
+    for _ in range(500):
+        if provider["seen"]:
+            return provider["seen"][0]
+        time.sleep(0.02)
+    raise AssertionError("the call did not reach the stand-in service")
 
 
 def finished(job):
-    for _ in range(400):
-        got = api("GET", "/api/compact/%d" % job)
+    for _ in range(1000):
+        got = api("GET", "/api/jobs/%d" % job)
         if got["state"] != "running":
             return got
         time.sleep(0.02)
@@ -617,42 +678,73 @@ def finished(job):
 
 
 def job_files():
-    folder = os.path.join(state, "compact")
+    folder = os.path.join(state, "jobs")
     return sorted(os.listdir(folder)) if os.path.isdir(folder) else []
 
 
-def compact():
+def put(**body):
+    return api("PUT", "/api/ai", body)
+
+
+def ai_settings():
+    return {p["id"]: p for p in api("GET", "/api/ai")["providers"]}
+
+
+def ai():
     cookies[0] = login(NEW_PASSWORD)
-    os.makedirs(box)
-    with open(fake, "w") as f:
-        f.write(FAKE % box)
-    os.chmod(fake, 0o700)
+    for method, path in [("GET", "/api/ai"), ("GET", "/api/jobs/1"), ("GET", "/api/compact"), ("GET", "/api/organize")]:
+        refused(method, path, 401, "signed_out", cookie="")
+    for method, path in [("PUT", "/api/ai"), ("POST", "/api/ai/test"), ("POST", "/api/ai/remove"), ("POST", "/api/compact"),
+                         ("POST", "/api/organize")]:
+        refused(method, path, 401, "signed_out", {}, cookie="")
+        refused(method, path, 403, "forbidden", {}, headers={"X-Arivu": None})
+        refused(method, path, 403, "forbidden", {}, headers={"Origin": "http://evil.example"})
+
+    got = api("GET", "/api/ai")
+    keys(got, "active providers")
+    assert got["active"] is None and [p["id"] for p in got["providers"]] == ["claude", "openai", "gemini", "nvidia", "custom"]
+    for p in got["providers"]:
+        keys(p, "id name model default_model base_url custom_address has_key key_end")
+        assert p["custom_address"] == (p["id"] == "custom") and p["has_key"] is False and p["key_end"] == ""
+        assert p["model"] == p["default_model"] and (p["id"] == "custom") == (p["model"] == "")
+
     one = api("POST", "/api/memories", {"title": "Compact one", "text": HOSTILE})["id"]
     two = api("POST", "/api/memories", {"title": "Compact two", "text": "Second quokka note"})["id"]
     ask = {"ids": [one, two, one], "words": 200}
-
-    for method, path in [("GET", "/api/compact"), ("GET", "/api/compact/1")]:
-        refused(method, path, 401, "signed_out", cookie="")
-    refused("POST", "/api/compact", 401, "signed_out", ask, cookie="")
-    refused("POST", "/api/compact", 403, "forbidden", ask, headers={"X-Arivu": None})
-    refused("POST", "/api/compact", 403, "forbidden", ask, headers={"Origin": "http://evil.example"})
-
-    # No settings, or only half of them: not set up.
-    for settings in [None, "MODEL_HOST=box.invalid\nMODEL_USER=\n"]:
-        if settings:
-            with open(model_env, "w") as f:
-                f.write(settings)
-        got = api("GET", "/api/compact")
-        keys(got, "ready instruction words max_bytes job")
-        assert got["ready"] is False and got["job"] is None, got
-        assert got["words"] == {"min": 150, "max": 2000, "default": 500} and got["max_bytes"] == 80000
-        assert got["instruction"].startswith("Compact the text below.") and got["instruction"].count("\n") == 6
-        refused("POST", "/api/compact", 503, "not_set_up", ask)
-    with open(model_env, "w") as f:
-        f.write("MODEL_HOST=SECRET-HOST.invalid\nMODEL_USER=SECRET-USER\n")
     got = api("GET", "/api/compact")
-    assert got["ready"] is True and "SECRET" not in json.dumps(got), got
-    refused("GET", "/api/compact/1", 404, "not_found")
+    keys(got, "ready provider model instruction words max_bytes job")
+    assert got["ready"] is False and got["provider"] == "" and got["job"] is None, got
+    assert got["words"] == {"min": 150, "max": 2000, "default": 500} and got["max_bytes"] == 400000
+    assert got["instruction"].startswith("Compact the text below.") and got["instruction"].count("\n") == 6
+    got = api("GET", "/api/organize")
+    keys(got, "ready provider model max_bytes job")
+    assert got["ready"] is False and got["job"] is None
+    refused("POST", "/api/compact", 503, "not_set_up", ask)
+    refused("POST", "/api/organize", 503, "not_set_up", {"text": "a chat"})
+    refused("POST", "/api/ai/test", 503, "not_set_up", {"provider": "gemini"})
+    refused("GET", "/api/jobs/1", 404, "not_found")
+
+    service = serve_provider()
+    address = "http://127.0.0.1:%d/v1" % service.server_port
+    for body in [{}, {"provider": "other"}, {"provider": "gemini", "base_url": address}, {"provider": "gemini", "key": "a b"},
+                 {"provider": "gemini", "model": "../x"}, {"provider": "custom", "base_url": "http://example.com/v1"},
+                 {"provider": "custom", "base_url": "ftp://127.0.0.1"}, {"provider": "custom", "extra": 1}]:
+        refused("PUT", "/api/ai", 400, "bad_request", body)
+    assert not os.path.exists(os.path.join(state, "ai.json"))
+    put(provider="custom", key=KEY, model="local-model", base_url=address + "/", active=True)
+    got = api("GET", "/api/ai")
+    mine = ai_settings()["custom"]
+    assert got["active"] == "custom" and mine["has_key"] and mine["key_end"] == "wxyz" and mine["base_url"] == address, mine
+    assert os.stat(os.path.join(state, "ai.json")).st_mode & 0o777 == 0o600
+    # An empty key keeps the stored one; a new address drops it.
+    put(provider="custom", key="", model="other-model")
+    assert ai_settings()["custom"]["has_key"] and ai_settings()["custom"]["model"] == "other-model"
+    put(provider="custom", base_url=address + "/x")
+    assert not ai_settings()["custom"]["has_key"]
+    refused("POST", "/api/compact", 503, "not_set_up", ask)
+    put(provider="custom", base_url=address, key=KEY, model="local-model")
+    got = api("GET", "/api/compact")
+    assert got["ready"] is True and got["provider"] == "Custom" and got["model"] == "local-model", got
 
     for body in [{"ids": [], "words": 200}, {"ids": [one], "words": 149}, {"ids": [one], "words": 2001},
                  {"ids": [one]}, {"words": 200}, {"ids": ["1"], "words": 200}, {"ids": one, "words": 200},
@@ -660,30 +752,35 @@ def compact():
                  {"ids": [one], "words": 200, "max_tokens": 9}]:
         refused("POST", "/api/compact", 400, "bad_request", body)
     refused("POST", "/api/compact", 404, "not_found", {"ids": [99999], "words": 200})
-    big = api("POST", "/api/memories", {"title": "Compact big", "text": "b" * 80000})["id"]
+    big = api("POST", "/api/memories", {"title": "Compact big", "text": "b" * 400000})["id"]
     refused("POST", "/api/compact", 400, "too_big", {"ids": [big], "words": 200})
+    refused("POST", "/api/organize", 400, "too_big", {"text": "b" * 400001})
+    refused("POST", "/api/organize", 400, "bad_request", {"text": "  "})
     assert job_files() == []
 
     # Slow: everything else answers, and a second job is refused.
     key = api("POST", "/api/connections", {"name": "Compact AI", "read_only": True})["key"]
-    fake_mode("slow")
+    mode("slow", "- short\n- <b>\u0ba4</b>")
     began = time.time()
     job = api("POST", "/api/compact", dict(ask, focus=HOSTILE[:80], instruction=""))["id"]
     assert time.time() - began < 2
-    request = seen("request.json")
-    keys(request, "instruction text max_tokens")
-    assert request["max_tokens"] == 500 and request["text"] == "## Compact one\n\n%s\n\n## Compact two\n\nSecond quokka note" % HOSTILE, request
-    assert request["instruction"] == api("GET", "/api/compact")["instruction"] + "\nWrite at most about 200 words.\nPay most attention to: " + HOSTILE[:80].strip()
-    how = seen("seen.json")
-    assert how["argv"] == [fake, model_env], how["argv"]
-    assert not any("quokka" in line or "PWNED" in line or "Compact one" in line for line in how["argv"] + how["parents"]), how
-    assert int(how["blocked"], 16) == 0, how["blocked"]
-    assert not any(t.startswith("socket:") or "arivu.db" in t for t in how["fds"]), how["fds"]
+    seen = arrived()
+    sent = seen["body"]
+    assert seen["path"] == "/v1/chat/completions" and seen["auth"] == "Bearer " + KEY
+    assert sent["model"] == "local-model" and sent["max_tokens"] == 4696 and sent["stream"] is False, sent
+    assert sent["messages"][1]["content"] == "## Compact one\n\n%s\n\n## Compact two\n\nSecond quokka note" % HOSTILE
+    assert sent["messages"][0]["content"] == api("GET", "/api/compact")["instruction"] + "\nWrite at most about 200 words.\nPay most attention to: " + HOSTILE[:80].strip()
+    calls = seen["processes"]
+    assert len(calls) == 1, calls
+    words, files, blocked = calls[0]
+    assert not any(KEY in w or "quokka" in w or "PWNED" in w for w in words), words
+    assert blocked == 0, blocked
+    # Nothing of the server's is held open: no listening socket (its own call is one socket), no memory file.
+    assert sum(t.startswith("socket:") for t in files) <= 1 and not any("arivu.db" in t for t in files), files
     assert not os.path.exists("PWNED") and not os.path.exists(os.path.join(root, "PWNED"))
-    assert os.stat(os.path.join(state, "compact")).st_mode & 0o777 == 0o700
-    assert job_files() == ["%d.out" % job, "%d.request" % job], job_files()
-    for name in job_files():
-        assert os.stat(os.path.join(state, "compact", name)).st_mode & 0o077 == 0, name
+    assert os.stat(os.path.join(state, "jobs")).st_mode & 0o777 == 0o700
+    # The request, which holds the key, is gone as soon as it has been read.
+    assert job_files() == ["%d.compact" % job], job_files()
     mcp = {"Authorization": "Bearer " + key, "Accept": "application/json, text/event-stream", "Mcp-Session-Id": "s1", "X-Arivu": None}
     search = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "memory_search", "arguments": {"query": "quokka"}}}
     for _ in range(3):
@@ -692,63 +789,130 @@ def compact():
         assert code == 200 and b"Compact two" in answer, (code, answer[:300])
         assert api("GET", "/api/memories?q=quokka")["items"]
         assert send("GET", "/", cookie="")[0] == 200 and send("GET", "/healthz", cookie="")[0] == 200
-        got = api("GET", "/api/compact/%d" % job)
-        keys(got, "id state seconds")
-        assert got["state"] == "running" and time.time() - began < 1, (got, time.time() - began)
+        got = api("GET", "/api/jobs/%d" % job)
+        keys(got, "id kind state seconds")
+        assert got["state"] == "running" and got["kind"] == "compact" and time.time() - began < 1, (got, time.time() - began)
         assert api("GET", "/api/compact")["job"]["id"] == job
         refused("POST", "/api/compact", 409, "busy", ask)
+        refused("POST", "/api/organize", 409, "busy", {"text": "a chat"})
+        refused("POST", "/api/ai/test", 409, "busy", {"provider": "custom"})
         time.sleep(0.4)
-    assert api("GET", "/api/compact/%d" % job)["seconds"] >= 1
-    open(os.path.join(box, "go"), "w").close()
+    assert api("GET", "/api/jobs/%d" % job)["seconds"] >= 1
+    provider["go"].set()
     got = finished(job)
-    keys(got, "id state text seconds cut")
+    keys(got, "id kind state text seconds cut")
     assert got["state"] == "done" and got["text"] == "- short\n- <b>\u0ba4</b>" and got["cut"] is False, got
     assert api("GET", "/api/compact")["job"] == got and job_files() == []
+    compacted = got
 
-    ends = {"ok": None, "fail": "Could not reach the model machine.", "bad": "cannot read", "crash": "cannot read",
-            "deep": "cannot read", "huge": "far too long"}
-    for mode, words in ends.items():
-        fake_mode(mode)
+    # The test of a key sends one word, and leaves the other results alone.
+    mode("ok", "OK")
+    job = api("POST", "/api/ai/test", {"provider": "custom"})["id"]
+    got = finished(job)
+    assert got["kind"] == "test" and got["state"] == "done" and got["text"] == "OK", got
+    assert arrived()["body"]["messages"] == [{"role": "user", "content": "hello"}]
+    assert api("GET", "/api/compact")["job"] == compacted
+
+    ends = {"cut": None, "used up": "whole output allowance", "401": "key was not accepted", "400": "refused the request",
+            "404": "model name", "429": "Too many requests", "credit": "no credit", "500": "HTTP 500", "broken": "cannot read",
+            "deep": "cannot read", "huge": "far too long", "gone": "", "redirect": "does not follow"}
+    for name, words in ends.items():
+        mode(name, "- a")
         next_job = api("POST", "/api/compact", ask)["id"]
         assert next_job > job
-        refused("GET", "/api/compact/%d" % job, 404, "not_found")
+        refused("GET", "/api/jobs/%d" % compacted["id"], 404, "not_found")
         job = next_job
         got = finished(job)
         if words is None:
             assert got["state"] == "done" and got["cut"] is True, got
         else:
-            keys(got, "id state message")
-            assert got["state"] == "failed" and words in got["message"] and "quokka" not in got["message"], (mode, got)
-        assert job_files() == [], (mode, job_files())
+            keys(got, "id kind state message")
+            assert got["state"] == "failed" and words in got["message"] and got["message"], (name, got)
+            assert "quetzal" not in got["message"] and "quokka" not in got["message"] and "Traceback" not in got["message"], got
+        assert job_files() == [], (name, job_files())
+    assert provider["elsewhere"] == 0, "a redirect was followed"
 
-    # A script that is not there.
-    os.rename(fake, fake + ".away")
-    assert api("GET", "/api/compact")["ready"] is False
-    refused("POST", "/api/compact", 503, "not_set_up", ask)
-    os.rename(fake + ".away", fake)
+    # "Make memories": good entries only, existing titles marked, nothing saved.
+    count = len(api("GET", "/api/memories?limit=100")["items"])
+    mode("ok", "```json\n" + json.dumps({"memories": [
+        {"title": "Trip to Madurai", "text": "- 12 January, see [[Compact two]]"},
+        {"title": "compact TWO", "text": "- Added"},
+        {"title": "Bad [title]", "text": "x"}, {"title": "Empty", "text": " "}]}) + "\n```")
+    job = api("POST", "/api/organize", {"text": "We talked about the second quokka note and a trip to Madurai."})["id"]
+    got = finished(job)
+    keys(got, "id kind state memories seconds")
+    assert got["kind"] == "organize" and got["memories"] == [
+        {"title": "Trip to Madurai", "text": "- 12 January, see [[Compact two]]", "existing": None},
+        {"title": "Compact two", "text": "- Added", "existing": {"id": two, "version": 1}}], got
+    assert api("GET", "/api/organize")["job"] == got
+    asked = arrived()["body"]["messages"]
+    assert "JSON" in asked[0]["content"] and "- Compact two\n" in asked[1]["content"] and "<chat>" in asked[1]["content"], asked
+    assert len(api("GET", "/api/memories?limit=100")["items"]) == count
+    for name, text, words in [("ok", "Sorry, no.", "not in the form"), ("cut", '{"memories":[{"title":"A",', "cut off")]:
+        mode(name, text)
+        got = finished(api("POST", "/api/organize", {"text": "a chat"})["id"])
+        assert got["state"] == "failed" and words in got["message"], got
 
-    # A restart in the middle of a job.
-    fake_mode("slow")
+    # A certificate no one signed is refused, and the key is not sent.
+    pem, private = os.path.join(root, "cert.pem"), os.path.join(root, "cert.key")
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=127.0.0.1",
+                    "-addext", "subjectAltName=IP:127.0.0.1", "-keyout", private, "-out", pem], check=True, capture_output=True)
+    secure = serve_provider((pem, private))
+    put(provider="custom", base_url="https://127.0.0.1:%d/v1" % secure.server_port, key=KEY)
+    mode("ok", "OK")
+    got = finished(api("POST", "/api/ai/test", {"provider": "custom"})["id"])
+    assert got["state"] == "failed" and "certificate" in got["message"] and provider["seen"] == [], (got, provider["seen"])
+    secure.shutdown()
+
+    # A restart in the middle of a job: the port is free at once, and the job is reported as failed.
+    put(provider="custom", base_url=address, key=KEY)
+    mode("slow", "- late")
     job = api("POST", "/api/compact", ask)["id"]
-    seen("request.json")
+    arrived()
     stop()
     start()
     got = api("GET", "/api/compact")["job"]
     assert got["id"] == job and got["state"] == "failed" and "restarted" in got["message"], got
     assert job_files() == []
-    # The left-over script ends later and disturbs nothing.
-    open(os.path.join(box, "go"), "w").close()
-    time.sleep(0.3)
-    fake_mode("ok")
+    # The left-over call ends later and leaves no answer behind, with nobody asking.
+    provider["go"].set()
+    time.sleep(0.5)
+    assert job_files() == [], job_files()
+    mode("ok", "- a")
     assert finished(api("POST", "/api/compact", ask)["id"])["state"] == "done"
     assert job_files() == []
+
+    # Any use of the website takes a finished answer in and removes its file.
+    mode("ok", "- unasked")
+    job = api("POST", "/api/compact", ask)["id"]
+    for _ in range(500):
+        if "%d.done" % job in job_files():
+            break
+        time.sleep(0.02)
+    assert "%d.out" % job in job_files(), job_files()
+    api("GET", "/api/session")
+    assert job_files() == [], job_files()
+    assert api("GET", "/api/jobs/%d" % job)["text"] == "- unasked"
+
+    # Files of no running job go when a key is removed.
+    with open(os.path.join(state, "jobs", "1.out"), "w") as f:
+        f.write("old quokka answer")
+    api("POST", "/api/ai/remove", {"provider": "custom"})
+    assert job_files() == [], job_files()
+    got = api("GET", "/api/ai")
+    assert got["active"] is None and not ai_settings()["custom"]["has_key"] and ai_settings()["custom"]["model"] == "local-model"
+    with open(os.path.join(state, "ai.json")) as f:
+        assert KEY not in f.read()
+    service.shutdown()
+    # The key went to the service and nowhere else.
+    assert not any(b"quetzal" in body for body in answers)
 
 
 def nothing_private_in_log():
     log.seek(0)
     text = log.read().decode("utf-8", "replace")
     for secret in [PASSWORD, NEW_PASSWORD, "Zebra", "quokka", "Renamed", "Nowhere", "Second", "Web AI", "wrong guess", "arivu_",
-                   "SECRET-HOST", "SECRET-USER", "PWNED", "Compact one", "Traceback"] + seen_cookies:
+                   "quetzal", "sk-FAKE", "PWNED", "Compact one", "Traceback"] + seen_cookies:
         assert secret not in text, secret
 
 
@@ -767,7 +931,7 @@ def main():
     done = set_password(PASSWORD)
     assert done.returncode == 0 and PASSWORD.encode() not in done.stdout + done.stderr, done
     for check in [site_files, signed_out_routes, bodies_unread, hosts, sign_in_and_throttle, memories,
-                  long_query_and_nul, suggestions, connections, sessions, compact, lockout, https_cookie, nothing_private_in_log]:
+                  long_query_and_nul, suggestions, connections, sessions, ai, lockout, https_cookie, nothing_private_in_log]:
         check()
         print("ok " + check.__name__)
 

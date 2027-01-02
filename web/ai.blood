@@ -1,0 +1,278 @@
+/// The AI services the owner can choose, and `state/ai.json` which keeps their
+/// keys (`docs/WEB.md`, "AI provider"). A key goes out to its service only: it
+/// is never in an answer to the browser, a log line or an error.
+namespace web
+
+const MAX_SETTINGS_BYTES: u64 = 65536
+const MAX_KEY_BYTES: u64 = 500
+const MAX_MODEL_BYTES: u64 = 200
+const MAX_ADDRESS_BYTES: u64 = 300
+/// A shorter key has no end that is safe to show.
+const SHOWABLE_KEY_BYTES: u64 = 8
+
+struct Provider { id: str, name: str, default_model: str, base_url: str }
+
+/// The default models are cheap, generally available ones (2 January 2027).
+fn provider(id: str) -> Option<Provider> {
+    match id {
+        "claude" => .Some(Provider { id: "claude", name: "Claude", default_model: "claude-haiku-5-5", base_url: "https://api.anthropic.com" })
+        "openai" => .Some(Provider { id: "openai", name: "ChatGPT", default_model: "gpt-6-luna", base_url: "https://api.openai.com/v1" })
+        "gemini" => .Some(Provider { id: "gemini", name: "Gemini", default_model: "gemini-3.5-flash-lite", base_url: "https://generativelanguage.googleapis.com" })
+        "nvidia" => .Some(Provider { id: "nvidia", name: "NVIDIA", default_model: "nvidia/nemotron-3.5-lightning-30b-a3b", base_url: "https://integrate.api.nvidia.com/v1" })
+        "custom" => .Some(Provider { id: "custom", name: "Custom", default_model: "", base_url: "" })
+        _ => .None
+    }
+}
+
+fn provider_ids() -> Vec<str> { ["claude", "openai", "gemini", "nvidia", "custom"] }
+
+/// What the owner saved for one service. An empty field means "not set".
+@derive(std.Json)
+struct Saved { id: str, key: str, model: str, base_url: str }
+
+@derive(std.Json)
+struct Settings { active: str, providers: Vec<Saved> }
+
+fn no_settings() -> Settings { Settings { active: "", providers: [] } }
+
+fn Settings.of(s: Settings, id: str) -> Saved {
+    for i in 0..s.providers.len() {
+        if s.providers[i].id == id {
+            let p = s.providers[i]
+            return Saved { id: p.id.clone(), key: p.key.clone(), model: p.model.clone(), base_url: p.base_url.clone() }
+        }
+    }
+    Saved { id: id.clone(), key: "", model: "", base_url: "" }
+}
+
+fn Settings.put(mut s: Settings, move saved: Saved) {
+    let kept: Vec<Saved> = []
+    for i in 0..s.providers.len() {
+        if s.providers[i].id != saved.id { kept.push(s.of(s.providers[i].id)) }
+    }
+    kept.push(move saved)
+    s.providers = move kept
+}
+
+fn settings_path(state: str) -> str { std.path.join(state, "ai.json") }
+
+/// A missing file, or one that cannot be read, holds nothing.
+fn load_ai(state: str) -> Settings needs { std.sys.Fs, std.sys.Stdio } {
+    let path = settings_path(state)
+    try {
+        if !std.sys.Fs.exists(path)? { return no_settings() }
+        let bytes = std.sys.Fs.read_regular_bounded(path, MAX_SETTINGS_BYTES)?
+        std.json.decode<Settings>(std.text.from_utf8_slice(bytes.view_of())?)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("event=ai_settings_unreadable")
+            no_settings()
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("event=ai_settings_unreadable")
+            no_settings()
+        }
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("event=ai_settings_unreadable")
+            no_settings()
+        }
+    }
+}
+
+/// Writes the whole file beside the old one and renames it into place, so a stop
+/// at any moment leaves one of the two.
+fn save_ai(state: str, settings: Settings) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = settings_path(state)
+    let temp = "$path.new"
+    if std.sys.Fs.exists(temp)? { std.sys.Fs.remove(temp)? }
+    write_private(temp, std.json.encode(settings))?
+    std.sys.Fs.rename(temp, path)?
+}
+
+/// The address as it will be kept, or why it cannot be used. `http` is allowed
+/// only to this machine or a private network, where no stranger can read it.
+fn checked_address(raw: str) -> str fails { Bad } {
+    let url = raw.trim().clone()
+    // First: taking slashes off copies the address each time.
+    if url.len() > MAX_ADDRESS_BYTES { fail bad("The address is too long.") }
+    while url.ends_with("/") { url = url[0..url.len() - 1].clone() }
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b <= ' ' || b >= 127 || b == '@' || b == '?' || b == '#' || b == '\\' || b == '%' {
+            fail bad("The address has a character that is not allowed. Give it like https://host/v1.")
+        }
+    }
+    let secure = url.starts_with("https://")
+    if !secure && !url.starts_with("http://") { fail bad("The address must start with https://.") }
+    let rest = url[(if secure { 8u64 } else { 7u64 })..url.len()].clone()
+    let pieces = rest.split("/")
+    let authority = pieces[0].clone()
+    let host = host_name(authority)
+    if authority.starts_with("[") {
+        if !is_bracketed_ip(authority) { fail bad("The address is not valid.") }
+        host = authority.split("]")[0][1..].clone()
+    } else if authority.split(":").len() > 2 {
+        fail bad("The address is not valid. Put an IPv6 address in [brackets].")
+    }
+    if host.is_empty() { fail bad("The address has no host name.") }
+    if !secure && !private_host(host) {
+        fail bad("Without https, the address must be localhost or an address on your private network, such as 192.168.1.5.")
+    }
+    url
+}
+
+/// This machine or a private network (Tailscale's 100.64.0.0/10 included).
+fn private_host(host: str) -> bool {
+    if host == "localhost" { return true }
+    match http.parse_ip(host) {
+        .Some(.V4 { addr }) => {
+            let a = addr / 16777216
+            let b = addr / 65536 % 256
+            a == 127 || a == 10 || (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168) || (a == 100 && b >= 64 && b <= 127)
+        }
+        .Some(.V6 { .. }) => {
+            let low = std.text.ascii_lower_str(host)
+            low == "::1" || low.starts_with("fc") || low.starts_with("fd")
+        }
+        _ => false
+    }
+}
+
+fn checked_key(raw: str) -> str fails { Bad } {
+    let key = raw.trim()
+    if key.len() > MAX_KEY_BYTES { fail bad("That key is too long.") }
+    for i in 0..key.len() {
+        if key.byte(i) <= ' ' || key.byte(i) >= 127 { fail bad("A key has no spaces or unusual characters. Copy it again.") }
+    }
+    key.clone()
+}
+
+/// A model name goes into a request and, for Gemini, into the address.
+fn checked_model(id: str, raw: str) -> str fails { Bad } {
+    let model = raw.trim().clone()
+    if id == "gemini" && model.starts_with("models/") { model = model[7..model.len()].clone() }
+    if model.len() > MAX_MODEL_BYTES { fail bad("That model name is too long.") }
+    for i in 0..model.len() {
+        let b = model.byte(i)
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') ||
+            b == '-' || b == '_' || b == '.' || b == ':' || (id != "gemini" && (b == '/' || b == '@'))
+        if !plain { fail bad("That model name has a character that is not allowed.") }
+    }
+    model
+}
+
+/// The service ready to be called: its saved values over the defaults.
+struct Chosen { id: str, name: str, model: str, base_url: str, key: str }
+
+fn chosen(s: Settings, id: str) -> Option<Chosen> {
+    let .Some(p) = provider(id) else { return .None }
+    let saved = s.of(id)
+    let model = if saved.model.is_empty() { p.default_model.clone() } else { saved.model.clone() }
+    let base_url = if p.id == "custom" { saved.base_url.clone() } else { p.base_url.clone() }
+    .Some(Chosen { id: p.id.clone(), name: p.name.clone(), model, base_url, key: saved.key.clone() })
+}
+
+fn Chosen.ready(c: Chosen) -> bool {
+    !c.key.is_empty() && !c.model.is_empty() && !c.base_url.is_empty()
+}
+
+@derive(std.Json)
+struct ProviderOut {
+    id: str,
+    name: str,
+    model: str,
+    default_model: str,
+    base_url: str,
+    custom_address: bool,
+    has_key: bool,
+    key_end: str,
+}
+
+@derive(std.Json)
+struct AiOut { active: Option<str>, providers: Vec<ProviderOut> }
+
+fn key_end(key: str) -> str {
+    if key.len() < SHOWABLE_KEY_BYTES { return "" }
+    key[key.len() - 4..key.len()].clone()
+}
+
+/// `GET /api/ai`.
+fn ai_info(state: str) -> http.Response needs { std.sys.Fs, std.sys.Stdio } {
+    let s = load_ai(state)
+    let list: Vec<ProviderOut> = []
+    let ids = provider_ids()
+    for i in 0..ids.len() {
+        let id = ids[i]
+        let .Some(p) = provider(id) else { continue }
+        let .Some(c) = chosen(s, id) else { continue }
+        list.push(ProviderOut {
+            id: p.id.clone(),
+            name: p.name.clone(),
+            model: c.model.clone(),
+            default_model: p.default_model.clone(),
+            base_url: c.base_url.clone(),
+            custom_address: p.id == "custom",
+            has_key: !c.key.is_empty(),
+            key_end: key_end(c.key),
+        })
+    }
+    let active: Option<str> = if s.active.is_empty() { .None } else { .Some(s.active.clone()) }
+    json(AiOut { active, providers: list })
+}
+
+fn provider_of(doc: std.json.Doc) -> Provider fails { Bad } {
+    let .Some(p) = provider(need_text(doc, "provider")?) else { fail bad("\"provider\" must be claude, openai, gemini, nvidia or custom.") }
+    p
+}
+
+fn saved_or_refused(state: str, settings: Settings) -> http.Response needs { std.sys.Fs, std.sys.Stdio } {
+    match (try save_ai(state, settings)) {
+        .Ok(_) => done()
+        .Err(_) => {
+            std.sys.Stdio.eprintln("event=ai_settings_not_saved")
+            refuse(500, "not_saved", "Arivu could not save the settings. Check the disk and try again.")
+        }
+    }
+}
+
+/// `PUT /api/ai`.
+fn ai_save(state: str, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Stdio } fails { Bad } {
+    let doc = object_of(req, ["provider", "key", "model", "base_url", "active"])?
+    let p = provider_of(doc)?
+    let s = load_ai(state)
+    let saved = s.of(p.id)
+    let key = checked_key(opt_text(doc, "key")? ?? "")?
+    if opt_text(doc, "base_url")? is .Some(typed) {
+        if p.id == "custom" {
+            let address = if typed.trim().is_empty() { "" } else { checked_address(typed)? }
+            // A key must not be sent to an address it was not saved with.
+            if address != saved.base_url { saved.key = "" }
+            saved.base_url = address
+        } else if typed.trim() != p.base_url && !typed.trim().is_empty() {
+            fail bad("The address of ${p.name} cannot be changed. Use Custom for another address.")
+        }
+    }
+    if !key.is_empty() { saved.key = key }
+    if opt_text(doc, "model")? is .Some(model) { saved.model = checked_model(p.id, model)? }
+    s.put(move saved)
+    if doc.root().get("active").is_some() {
+        if need_flag(doc, "active")? {
+            s.active = p.id.clone()
+        } else if s.active == p.id {
+            s.active = ""
+        }
+    }
+    saved_or_refused(state, s)
+}
+
+/// `POST /api/ai/remove`.
+fn ai_remove(state: str, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Stdio } fails { Bad } {
+    let doc = object_of(req, ["provider"])?
+    let p = provider_of(doc)?
+    let s = load_ai(state)
+    let saved = s.of(p.id)
+    saved.key = ""
+    s.put(move saved)
+    if s.active == p.id { s.active = "" }
+    saved_or_refused(state, s)
+}

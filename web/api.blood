@@ -430,6 +430,8 @@ fn Web.api(mut w: Web, mut store: core.Store, path: str, req: http.Request) -> h
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio }
     fails { core.Error, Bad }
 {
+    // Any use of the website takes in a finished answer and clears its files.
+    w.jobs.poll(std.sys.Clock.now())
     let parts = path.split("/")
     // `/api/a/b/c` splits into "", "api", "a", "b", "c".
     if parts.len() < 3 { return nothing_here() }
@@ -467,8 +469,12 @@ fn Web.api(mut w: Web, mut store: core.Store, path: str, req: http.Request) -> h
             "graph" if get => graph(mut store, req)?
             "connections" if get => connections(mut store)?
             "connections" if post => connect_ai(mut store, req)?
-            "compact" if get => w.compact.info()
-            "compact" if post => w.compact.begin(mut store, req)?
+            "ai" if get => ai_info(w.jobs.state)
+            "ai" if method is .Put => ai_save(w.jobs.state, req)?
+            "compact" if get => w.jobs.compact_info(mut store)?
+            "compact" if post => w.jobs.begin_compact(mut store, req)?
+            "organize" if get => w.jobs.organize_info(mut store)?
+            "organize" if post => w.jobs.begin_organize(mut store, req)?
             _ => nothing_here()
         }
         4 => {
@@ -476,8 +482,12 @@ fn Web.api(mut w: Web, mut store: core.Store, path: str, req: http.Request) -> h
                 let _ = object_of(req, [])?
                 let emptied = store.empty_trash(owner())?
                 json(CountOut { count: emptied.count })
-            } else if what == "compact" && id_of(parts[3]).is_some() && get {
-                w.compact.one(id_of(parts[3]) ?? 0)
+            } else if what == "jobs" && id_of(parts[3]).is_some() && get {
+                w.jobs.one(mut store, id_of(parts[3]) ?? 0)?
+            } else if what == "ai" && parts[3] == "remove" && post {
+                ai_remove(w.jobs.state, req)?
+            } else if what == "ai" && parts[3] == "test" && post {
+                w.jobs.begin_test(req)?
             } else if what == "memories" && id_of(parts[3]).is_some() && get {
                 one_memory(mut store, id_of(parts[3]) ?? 0)?
             } else if what == "memories" && id_of(parts[3]).is_some() && method is .Put {

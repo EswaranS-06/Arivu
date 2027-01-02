@@ -13,6 +13,8 @@ fn run_command(command: Command) -> u8
             .Serve => serve(load_settings()?)
             .Stdio => run_stdio()
             .Password => set_password(load_state()?)
+            // `main` runs it: only there can AWS-LC be provided.
+            .ModelCall { .. } => 2u8
             other => run_key_command(load_state()?, other)
         }
     } catch {
@@ -27,7 +29,10 @@ pub fn main() -> u8 {
     provide { std.sys.Host } {
         try {
             let args = std.os.args()
-            run_command(parse_command(args.view_of())?)
+            match parse_command(args.view_of())? {
+                .ModelCall { request, answer } => provide { tls.awslc.Sys, tls.awslc.Live } { run_model_call(request, answer) }
+                command => run_command(command)
+            }
         } catch {
             BadCommand { message } => {
                 std.sys.Stdio.eprintln("arivu: $message")

@@ -49,6 +49,18 @@ fn clean_title(raw: str) -> str fails { Error } {
     title.clone()
 }
 
+/// The title as it would be stored, if it can be used at all.
+pub fn usable_title(raw: str) -> Option<str> {
+    let cleaned = try clean_title(raw)
+    match move cleaned {
+        .Ok(title) => .Some(title)
+        .Err(_) => .None
+    }
+}
+
+/// What two titles that count as the same have in common.
+pub fn title_key(title: str) -> str { fold_title(title) }
+
 /// The key titles are compared by.
 fn fold_title(title: str) -> str {
     let out = ""

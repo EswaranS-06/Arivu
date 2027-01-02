@@ -15,7 +15,7 @@ Usage:
   arivu stdio                    connect an AI that starts local programs
   arivu help
 
-Settings: ARIVU_BIND, ARIVU_STATE, ARIVU_SITE, ARIVU_HTTPS, ARIVU_HOST, ARIVU_MODEL, ARIVU_COMPACT_CMD, ARIVU_COMPACT_ENV. For stdio: ARIVU_URL, ARIVU_KEY.
+Settings: ARIVU_BIND, ARIVU_STATE, ARIVU_SITE, ARIVU_HTTPS, ARIVU_HOST, ARIVU_MODEL. For stdio: ARIVU_URL, ARIVU_KEY.
 """
 
 enum Command {
@@ -26,6 +26,8 @@ enum Command {
     KeyList,
     KeyOff { id: i64 },
     Password,
+    /// Started by the server itself for one job.
+    ModelCall { request: str, answer: str },
 }
 
 /// A command line that cannot be run. `message` says what to type instead.
@@ -38,6 +40,10 @@ fn parse_command(args: [str]) -> Command fails { BadCommand } {
     match args[0].clone() {
         "serve" => if args.len() == 1 { return .Serve }
         "help" | "--help" | "-h" => return .Help
+        "model-call" => {
+            if args.len() == 3 { return .ModelCall { request: args[1].clone(), answer: args[2].clone() } }
+            fail bad_command("model-call is used by the server itself.")
+        }
         "stdio" => {
             if args.len() == 1 { return .Stdio }
             fail bad_command("stdio takes no arguments. Put the key in ARIVU_KEY: other users can see a command line.")

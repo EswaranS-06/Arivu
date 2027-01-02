@@ -1,16 +1,10 @@
 // "Copy for an AI": pick memories and copy them as plain Markdown, for AIs that cannot connect.
 import { h, time, toast, copyText, notice, changed } from '../ui.js';
 import { get, post, query } from '../api.js';
+import { follow, duration } from '../job.js';
 
 const PAGE_SIZE = 50;
 const HEADER = 'My notes from Arivu:';
-const POLL_MS = 3000;
-// Rough speeds of the model machine, for "about how long".
-const BYTES_PER_TOKEN = 3;
-const READ_PER_SECOND = 100;
-const WRITE_PER_SECOND = 15;
-const estimates = new Map();    // job id -> seconds; kept while the site stays open
-
 export async function show(root) {
   document.title = 'Copy for an AI - Arivu';
   const picks = new Map();      // id -> {id, title, text, failed}; text is null while it loads
@@ -176,16 +170,14 @@ export async function show(root) {
   return compact.stop;
 }
 
-// "Compact": a small model on the owner's other machine shortens the picked
-// memories. The job runs on the server, so leaving the page does not stop it.
+// "Compact": the AI service chosen in Settings shortens the picked memories.
+// The job runs on the server, so leaving the page does not stop it.
 function compactPart(picks) {
   let info = null;              // GET /api/compact
   let job = null;               // the latest job, as the server gives it
-  let since = 0;                // when the running job started, by this browser's clock
   let sending = false;
   let gone = false;
-  let pollTimer = null;
-  let clockTimer = null;
+  let stopJob = null;
 
   const focus = h('input', { id: 'compact-focus', type: 'text', maxlength: 500, autocomplete: 'off' });
   const size = h('input', { id: 'compact-words', type: 'range', step: 50 });
@@ -209,9 +201,10 @@ function compactPart(picks) {
   const said = h('p', { class: 'sr-only', role: 'status' });
   const outcome = h('div', { class: 'outcome' });
   const body = h('div', {}, loading());
+  const about = h('p', { class: 'hint' }, 'An AI service writes a shorter version of the picked memories.');
   const node = h('section', { class: 'compact', 'aria-labelledby': 'compact-title' },
     h('h2', { id: 'compact-title', class: 'sec' }, 'Compact'),
-    h('p', { class: 'hint' }, 'The picked memories are sent to your model machine, which writes a shorter version of them.'),
+    about,
     body);
   button.setAttribute('aria-describedby', 'compact-why');
   size.addEventListener('input', showSize);
@@ -237,8 +230,12 @@ function compactPart(picks) {
         instruction.value = info.instruction;
         showSize();
       }
+      about.textContent = info.ready
+        ? `The picked memories are sent to ${info.provider} (model ${info.model}), which writes a shorter version of them.`
+        : 'An AI service writes a shorter version of the picked memories.';
       const setup = info.ready ? form : h('p', { class: 'banner' },
-        h('span', {}, 'Compact is not set up yet. On the server, put MODEL_HOST and MODEL_USER in the .env file beside run.sh, then reload this page.'));
+        h('span', {}, 'Compact is not set up yet. Choose an AI service and add its key.'),
+        h('a', { class: 'btn', href: '#/settings' }, 'Open Settings'));
       body.replaceChildren(setup, said, outcome);
       take(info.job);
     } catch (err) {
@@ -270,8 +267,6 @@ function compactPart(picks) {
   async function start() {
     if (button.disabled) return;
     const words = Number(size.value);
-    const tokens = pickedBytes() / BYTES_PER_TOKEN;
-    const estimate = tokens / READ_PER_SECOND + Math.min(words * 2, tokens) / WRITE_PER_SECOND;
     const request = { ids: [...picks.keys()], words };
     if (focus.value.trim()) request.focus = focus.value.trim();
     if (instruction.value.trim() && instruction.value !== info.instruction) request.instruction = instruction.value;
@@ -280,7 +275,6 @@ function compactPart(picks) {
     problem.textContent = '';
     try {
       const { id } = await post('/compact', request);
-      estimates.set(id, estimate);
       sending = false;
       if (!gone) take({ id, state: 'running', seconds: 0 });
     } catch (err) {
@@ -296,24 +290,19 @@ function compactPart(picks) {
   function take(next) {
     const before = job;
     job = next;
-    clearTimeout(pollTimer);
-    clearInterval(clockTimer);
+    stopJob?.();
     picksChanged();
     if (!job) { outcome.replaceChildren(); return; }
     if (job.state === 'running') {
-      since = Date.now() - job.seconds * 1000;
       const passed = h('p', {});
       const lost = h('p', { class: 'err', role: 'status' });
-      const estimate = estimates.get(job.id);
-      const guess = estimate
-        ? `Roughly ${duration(Math.max(60, Math.ceil(estimate / 60) * 60))}, plus up to a minute to wake the machine.`
-        : 'It usually takes a few minutes.';
-      const tick = () => { passed.textContent = `Compacting… ${duration((Date.now() - since) / 1000)} so far.`; };
-      tick();
-      clockTimer = setInterval(tick, 1000);
-      outcome.replaceChildren(passed, h('p', { class: 'hint' }, `${guess} You can leave this page and come back.`), lost);
+      outcome.replaceChildren(passed, h('p', { class: 'hint' }, 'This can take a few minutes. You can leave this page and come back.'), lost);
       said.textContent = 'Compacting has started.';
-      pollTimer = setTimeout(() => poll(job.id, lost), POLL_MS);
+      stopJob = follow(job, {
+        tick: (seconds, trouble) => { passed.textContent = `Compacting… ${duration(seconds)} so far.`; lost.textContent = trouble; },
+        end: take,
+        gone: load,
+      });
     } else if (job.state === 'done') {
       outcome.replaceChildren(result(job));
       if (before?.state === 'running') said.textContent = 'The shorter version is ready.';
@@ -321,22 +310,6 @@ function compactPart(picks) {
       outcome.replaceChildren(h('p', { class: 'err', role: 'alert' }, `Compacting did not work. ${job.message}`));
       said.textContent = '';
     }
-  }
-
-  async function poll(id, lost) {
-    try {
-      const next = await get(`/compact/${id}`);
-      if (gone || job?.id !== id) return;
-      if (next.state !== 'running') return take(next);
-      since = Date.now() - next.seconds * 1000;
-      lost.textContent = '';
-    } catch (err) {
-      if (gone || job?.id !== id || err.code === 'signed_out') return;
-      // Replaced by a newer job, or lost in a restart: ask for the latest.
-      if (err.status === 404) return load();
-      lost.textContent = `${err.message} Trying again.`;
-    }
-    pollTimer = setTimeout(() => poll(id, lost), POLL_MS);
   }
 
   function result(done) {
@@ -374,19 +347,10 @@ function compactPart(picks) {
 
   function stop() {
     gone = true;
-    clearTimeout(pollTimer);
-    clearInterval(clockTimer);
+    stopJob?.();
   }
 
   return { node, picksChanged, stop };
-}
-
-/** "40 s", "3 min", "2 min 5 s". */
-function duration(seconds) {
-  const all = Math.max(0, Math.round(seconds));
-  const minutes = Math.floor(all / 60);
-  const rest = all % 60;
-  return minutes ? `${minutes} min${rest ? ` ${rest} s` : ''}` : `${rest} s`;
 }
 
 function loading() {

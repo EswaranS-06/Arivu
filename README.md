@@ -171,14 +171,14 @@ Arivu needs no settings. You can change these things by putting them in front of
 | `ARIVU_BIND` | The address and port Arivu listens on | `127.0.0.1:9010` (this computer only) |
 | `ARIVU_STATE` | The folder that holds your memories | `state`, inside the Arivu folder |
 | `ARIVU_MODEL` | The [model file](docs/INSTALL.md#search-by-meaning) for search by meaning | `model/arivu-embed-v1.bin` in that folder |
-| `ARIVU_COMPACT_CMD` | The script that [Compact](docs/WEBSITE.md#compact) runs | `./tools/model/send.sh` |
-| `ARIVU_COMPACT_ENV` | The file that names the model machine | `./.env` |
 
 For example, to use port 9020:
 
 ```bash
 ARIVU_BIND=127.0.0.1:9020 ./run.sh
 ```
+
+The AI service for [Compact and Make memories](docs/WEBSITE.md#ai-provider) is chosen on the website's **Settings** page.
 
 To reach Arivu from your other computers, see [Use it from other computers](docs/INSTALL.md#use-it-from-other-computers).
 

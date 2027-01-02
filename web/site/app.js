@@ -55,6 +55,7 @@ function buildSide() {
     link('#/copy', 'copy', 'Copy for an AI', 'copy'),
     list,
     h('div', { class: 'foot' },
+      link('#/settings', 'settings', 'Settings', 'settings'),
       link('#/trash', 'trash', 'Trash', 'trash', trashCount),
       h('button', { class: 'row', onclick: signOut }, icon('out'), 'Sign out')));
   const tab = (name, label, symbol, hash) => hash
@@ -133,9 +134,9 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden) refr
 /* Routes */
 const PAGES = {
   memory: '/pages/memory.js', new: '/pages/memory.js', map: '/map.js', changes: '/pages/changes.js',
-  ais: '/pages/ais.js', paste: '/pages/paste.js', copy: '/pages/copy.js', trash: '/pages/trash.js',
+  ais: '/pages/ais.js', paste: '/pages/paste.js', copy: '/pages/copy.js', trash: '/pages/trash.js', settings: '/pages/settings.js',
 };
-const TITLES = { new: 'New memory', map: 'Map', changes: 'Changes', ais: 'Connected AIs', paste: 'Paste a chat', copy: 'Copy for an AI', trash: 'Trash', memories: 'Memories', more: 'More' };
+const TITLES = { new: 'New memory', map: 'Map', changes: 'Changes', ais: 'Connected AIs', paste: 'Paste a chat', copy: 'Copy for an AI', trash: 'Trash', settings: 'Settings', memories: 'Memories', more: 'More' };
 
 function parse() {
   const [path, search = ''] = location.hash.replace(/^#\/?/, '').split('?');

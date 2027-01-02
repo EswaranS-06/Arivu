@@ -63,14 +63,14 @@ fn serve(settings: Settings) -> u8
         }
         // Said only once the port and the memory file are known to be usable.
         if site.len() == 0 { std.sys.Stdio.eprintln("arivu: no website files in ${settings.site}. Set ARIVU_SITE to the web/site folder.") }
-        // If its folder cannot be read, "Compact" says it is not set up; the rest works.
-        let compact = try { web.Compact.open(settings.compact_cmd, settings.compact_env, settings.state)? } catch {
+        // If the job folder cannot be read, jobs are off; the rest works.
+        let jobs = try { web.Jobs.open(settings.state)? } catch {
             std.sys.IoError { .. } => {
-                std.sys.Stdio.eprintln("arivu: cannot use ${settings.state}/compact, so Compact is off")
-                web.Compact.off()
+                std.sys.Stdio.eprintln("arivu: cannot use ${settings.state}/jobs, so the AI features are off")
+                web.Jobs.off()
             }
         }
-        let hub = std.sync.Shared.new_mutex(new_hub(move store, move change, move read_only, web.Web.new(move site, settings.https, settings.hosts.clone(), move compact)))
+        let hub = std.sync.Shared.new_mutex(new_hub(move store, move change, move read_only, web.Web.new(move site, settings.https, settings.hosts.clone(), move jobs)))
         defer close_hub(move hub)
         std.sys.Stdio.eprintln("arivu $VERSION listening on http://${settings.bind_text}")
         run_server(listener, signals, hub)?

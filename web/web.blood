@@ -22,11 +22,11 @@ pub struct Web {
     priv https: bool,
     /// The names of `ARIVU_HOST`, in lower case.
     priv hosts: Vec<str>,
-    priv compact: Compact,
+    priv jobs: Jobs,
 }
 
-pub fn Web.new(move site: Site, https: bool, move hosts: Vec<str> = [], move compact: Compact = Compact.off()) -> Web {
-    Web { site, guards: Guards {}, https, hosts, compact }
+pub fn Web.new(move site: Site, https: bool, move hosts: Vec<str> = [], move jobs: Jobs = Jobs.off()) -> Web {
+    Web { site, guards: Guards {}, https, hosts, jobs }
 }
 
 /// A name without its port or final dot, in lower case. Also for `ARIVU_HOST`.

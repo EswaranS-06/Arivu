@@ -3,7 +3,7 @@
 Last updated: 2 January 2027
 
 **Now:** stages 0, 1 and 2 are done. Stage 3 (search and links) is built and `./check.sh` passes. The pages that show suggestions and the dashed lines are website work and are not covered here.
-**Next:** the owner restarts the server with the new build and tries search and suggestions.
+**Next:** the owner restarts the server with the new build and tries search and suggestions. On branch `arivu-api`: add a Gemini key under Settings and press Test.
 
 **Address:** port 9010. The owner asked for 9000, but another app on the server uses it. Test over the private Tailscale network first. Cloudflare Tunnel comes later, in stage 5.
 
@@ -182,18 +182,40 @@ Last updated: 2 January 2027
 - After a newer Arivu has opened a memory file (server or `arivu password`), restart the running server. An older program cannot open the file again.
 - Not tried: a browser showing the new routes, a real AI app with the new tools, `shrink_model.py` from the steps in `INSTALL.md` on a fresh machine.
 
-## Compact (2 January 2027)
+## AI provider (branch `arivu-api`, 2 January 2027)
 
-Built; `./check.sh` passes. Contract: the last section of `docs/WEB.md`. Code: `web/compact.blood`, the "Compact" part of `web/site/pages/copy.js`, `tools/model/`. Settings: `ARIVU_COMPACT_CMD` (default `./tools/model/send.sh`), `ARIVU_COMPACT_ENV` (default `./.env`).
+Server side of "AI provider" in `docs/WEB.md`; `./check.sh` passes. It replaces the model machine, `.env` and `tools/model/` of branch `arivu-new`. The pages are website work and are not covered here.
 
-- The server starts the script through `/bin/sh` in the background and looks at files in `state/compact/` when the page asks. Only paths are on the command line.
-- The latest result is held in memory only: a restart forgets it, and a job that was running is reported as failed. Its script is not stopped; it ends by itself.
-- Tests use a stand-in script. Not tried: this path against the real model machine.
+### Code
+
+`web/ai.blood` services, settings, `state/ai.json`; `web/providers.blood` requests and replies (the doc pages used are named at its top); `web/jobs.blood` the three jobs; `web/organize.blood` "Make memories"; `app/model_call.blood` `arivu model-call REQUEST ANSWER`, the only code that uses https.
+
+### How it behaves
+
+- The server starts `/proc/$PPID/exe model-call` through `/bin/sh` in the background (660 s at most). Only paths are on the command line. The request file holds the key: 0600 in `state/jobs/` (0700), removed as soon as it is read.
+- TLS is `tls.awslc` (AWS-LC), with `allow_ffi: true` on that one dependency of `app`. The first build fetches or links its native library.
+- Every website request takes in a finished job and removes job files that belong to no running one; a call left over from before a restart removes its own. If no request ever comes, a finished answer stays in `state/jobs/` until the next one or a restart.
+- One job at a time. The latest result of each kind is held in memory only. After a restart an interrupted job is reported as failed; its call is not stopped and ends by itself.
+- Output allowance: Compact words × 3 + 4,096, Make memories 16,000, test 2,048 (a thinking model uses part of it for thoughts).
+- `custom` and `nvidia` get `max_tokens`; `openai` gets `max_completion_tokens`.
+- Related titles for "Make memories": up to 12 searches over parts of the chat, 60 titles at most.
+
+### Not tried
+
+- No real key: each named service was called once with an invalid key (TLS and the message worked). A real answer from any of them is untried, so the default model names are from their documents only.
+- A custom `https` service with a good certificate and a private address.
+
+### Known limits
+
+- A `custom` address with a host name over `http` is refused, even on a private network: use the IP address.
+- The server makes no size check of the model's own limits: a small custom model may refuse or cut a long text.
 
 ### Blood traps found
 
 - `std.sys.Process.run` waits for the child. To start something and go on, run `/bin/sh -c '( ... ) >/dev/null 2>&1 &'`.
 - A child of the server inherits its blocked stop signals (`std.sys.Signals.open`); `env --default-signal` restores them.
+- A C-backed layer such as `tls.awslc` can only be provided in `main` (or a test), and its `Dep` needs `allow_ffi: true`.
+- `test` is a keyword, so it cannot name a field. The JSON node type is `std.json.DocNode`; the character type is `std.text.Char`.
 
 ## Stage 0 tasks
 

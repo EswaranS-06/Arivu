@@ -1,0 +1,68 @@
+/// `arivu model-call REQUEST ANSWER`: one request to an AI service, made in a
+/// process of its own so that the server never waits. The request holds the key,
+/// so it is removed as soon as it is read. Nothing is ever printed.
+///
+/// Certificates are checked against the system's roots, no redirect is followed
+/// (`ClientFetch` makes one hop), and the reply has a size and a time limit.
+namespace app
+
+const MAX_REQUEST_BYTES: u64 = 8388608
+const CONNECT_MS: u64 = 15000
+
+fn send_failure(error: http.ClientError) -> str {
+    match error {
+        http.ClientError.Request { kind, .. } => match kind {
+            http.RequestError.Tls { .. } => "The service's certificate or secure connection could not be checked, so nothing was sent."
+            http.RequestError.Timeout { .. } => "The service did not answer in time. Try again, or use less text."
+            http.RequestError.Dns { .. } | http.RequestError.Connect { .. } => "The service cannot be reached. Check the address and the server's internet connection."
+            http.RequestError.PrivateAddress { .. } => "The service's name leads to a private address, so nothing was sent."
+            _ => "The connection to the service failed. Try again."
+        }
+        http.ClientError.Response { kind, .. } => match kind {
+            http.ResponseError.BodyTooLarge { .. } => "The answer was far too long. Try again with less text."
+            _ => "The service sent back an answer Arivu cannot read. Try again."
+        }
+    }
+}
+
+fn request_of(task: web.Task) -> http.ClientRequest fails { http.InvalidHeader } {
+    let wire = web.wire(task)
+    let request = http.ClientRequest.post(wire.url)
+    for i in 0..wire.headers.len() {
+        request = request.with_header(wire.headers[i].name, wire.headers[i].value)?
+    }
+    let total = task.seconds * 1000
+    let timeout = http.ClientTimeout { connect_ms: CONNECT_MS, headers_ms: total, total_ms: total, idle_ms: total }
+    request.timeout = timeout
+    request.with_json_body(wire.body).with_max_response_bytes(web.MAX_REPLY_BYTES)
+}
+
+fn ask(task: web.Task) -> web.Outcome needs { http.Client } {
+    let built: Option<http.ClientRequest> = try request_of(task)
+    let .Some(request) = built else { return .Problem { message: "The key holds a character that cannot be sent. Copy it again." } }
+    let sent: Result<http.ClientResponse, http.ClientError> = try http.Client.execute(request)
+    match move sent {
+        .Ok(reply) => web.read_reply(task, reply.status, reply.body.view_of())
+        .Err(error) => .Problem { message: send_failure(error) }
+    }
+}
+
+fn run_model_call(request: str, answer: str) -> u8
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+{
+    try {
+        let bytes = std.sys.Fs.read_regular_bounded(request, MAX_REQUEST_BYTES)?
+        std.sys.Fs.remove(request)?
+        let task = std.json.decode<web.Task>(std.text.from_utf8_slice(bytes.view_of())?)?
+        // Only a custom service may be on this machine or network, over http.
+        let custom = task.provider == "custom"
+        let config = http.ClientFetchConfig { allow_http: custom && task.base_url.starts_with("http://"), allow_private_ips: custom }
+        let outcome = provide { http.DnsLookup, http.ClientFetch(config) } { ask(task) }
+        std.sys.write_text(answer, web.outcome_json(outcome))?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => 1u8
+        std.Malformed { .. } => 1u8
+        std.json.Bad { .. } => 1u8
+    }
+}

@@ -4,7 +4,7 @@
 
 Arivu does not make backups by itself yet. Make one now and then, and always before an update.
 
-All your memories, old versions, Trash and keys are in one folder: `state`, inside the Arivu folder. Keys are stored only as fingerprints, so a backup does not contain a usable key. **Your memories in it are not encrypted.** Keep backups where only you can read them.
+All your memories, old versions, Trash and keys are in one folder: `state`, inside the Arivu folder. The keys of your connected AIs are stored only as fingerprints. The one exception: if you set up an AI provider, its API key is in `state/ai.json` as plain text, so do not copy that file into a backup you share. **Your memories in it are not encrypted.** Keep backups where only you can read them.
 
 ## Make a backup
 

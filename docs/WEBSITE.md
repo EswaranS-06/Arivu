@@ -50,14 +50,14 @@ Without this the page says that Arivu does not answer to this name.
 
 ## Compact
 
-On **Copy memories**, under the picked memories, **Compact** sends them to a small model on a second machine of yours, which writes a shorter version.
+On **Copy memories**, under the picked memories, **Compact** sends them to your [AI provider](#ai-provider), which writes a shorter version.
 
-1. Set it up once: in `.env` beside `run.sh`, put `MODEL_HOST` and `MODEL_USER` (also `MODEL_PORT` and `MODEL_KEY_FILE` if that machine needs them). The machine needs `tools/model/compact.py` and the model.
-2. Pick memories (80,000 bytes of text at most). If you like, say what to focus on, set the size, or change the instruction.
-3. Press **Compact**. It takes a few minutes. You can leave the page and come back.
+1. Set up the [AI provider](#ai-provider) once.
+2. Pick memories (400,000 bytes of text at most). If you like, say what to focus on, set the size, or change the instruction.
+3. Press **Compact**. You can leave the page and come back.
 4. **Copy** the result or **Save as a memory**. A model can drop or mix up facts: read it before you trust it. Your memories are not changed.
 
-One job runs at a time. Restarting Arivu stops the running job. While it runs, the text is in `state/compact/`, readable only by you, and is removed afterwards.
+One job runs at a time. Restarting Arivu forgets the results and stops waiting for a running job.
 
 ## Change or forget your password
 
@@ -68,3 +68,21 @@ Run `./run.sh password` again. This signs out every browser.
 - The website uses plain `http`, which is not encrypted. Use it on the same computer or over a private network such as Tailscale, never over the open internet.
 - Arivu reads the website files when it starts. After you update Arivu, restart it.
 - Search on the website matches words. Search by meaning is not built yet.
+
+## AI provider
+
+Compact and **Make memories** use an AI service that you pick.
+
+1. Open **Settings** (on a phone: **More**, then **Settings**). Choose Claude, ChatGPT, Gemini, NVIDIA or Custom, paste a key, and press **Save**. Custom also needs the address of an OpenAI-compatible service.
+2. Press **Test** to check the key and model.
+3. On **Paste a chat**, press **Make memories**. Read and edit what is proposed, untick what you do not want, and press **Save ticked**. Nothing is saved before that.
+
+The chosen memories and pasted chats are sent to the company you pick. The key is stored on the Arivu server and is never shown again.
+
+The models used unless you type another: Claude `claude-haiku-5-5`, ChatGPT `gpt-6-luna`, Gemini `gemini-3.5-flash-lite`, NVIDIA `nvidia/nemotron-3.5-lightning-30b-a3b`. Companies change their models: if Arivu says the model is not known, type a current name in Settings.
+
+For Gemini: make a key in Google AI Studio, paste it under **Gemini**, press **Save**, then **Test**.
+
+An address for Custom starts with `https://`. Plain `http://` works only for `localhost` and addresses on your private network (such as `http://192.168.1.5:11434/v1`). Custom needs a key even if your server ignores it: type any word.
+
+The key is kept in `state/ai.json`, which only your user can read. It is not encrypted, and it is not in your memory file, so a backup of the memories does not hold it. While a job runs, its text is in `state/jobs/`.

@@ -1,0 +1,158 @@
+namespace web
+
+test "the model gets the instruction, then the size, then the focus" {
+    let plain = instruction_for("  ", "", 500)?
+    assert plain == "${COMPACT_INSTRUCTION}\nWrite at most about 500 words."
+    let own = instruction_for(" Shorten it. ", " dates ", 150)?
+    assert own == "Shorten it.\nWrite at most about 150 words.\nPay most attention to: dates"
+    assert compact_tokens(150) == 4546 && compact_tokens(2000) == 10096
+}
+
+test "instruction and focus are limited by characters, not bytes" {
+    let long = ""
+    for i in 0..500 { long.push("த") }
+    assert (try instruction_for("", long, 500)).is_ok()
+    long.push("a")
+    assert (try instruction_for("", long, 500)).is_err()
+    let longer = ""
+    for i in 0..2001 { longer.push("a") }
+    assert (try instruction_for(longer, "", 500)).is_err()
+}
+
+fn answered(text: str) -> JobState { answer_of(std.bytes.of_str(text).view_of(), 7) }
+
+test "the call's answer ends a job, and anything else fails it" {
+    assert answered("{\"ok\":true,\"text\":\"- a\",\"cut\":true}") is .Done { seconds: 7, cut: true, .. }
+    assert answered("{\"ok\":true,\"text\":\"- a\"}") is .Done { cut: false, .. }
+    match answered("{\"ok\":false,\"error\":\"Too much.\"}") {
+        .Failed { message } => assert message == "Too much."
+        _ => assert false
+    }
+    for text in ["", "no", "[1]", "{}", "{\"ok\":1}", "{\"ok\":true}", "{\"ok\":true,\"text\":\"  \"}",
+        "{\"ok\":true,\"text\":5}", "{\"ok\":false}", "{\"ok\":true,\"text\":\"a\"}x"] {
+        assert answered(text) is .Failed { .. }
+    }
+}
+
+fn drafts(answer: str) -> Vec<Draft> {
+    match drafts_of(answer) {
+        .Some(found) => found
+        .None => [Draft { title: "NONE", text: "" }]
+    }
+}
+
+test "memories are taken from JSON, fenced or not, and bad entries are dropped" {
+    let fenced = drafts("Here:\n```json\n{\"memories\":[{\"title\":\" Trip \",\"text\":\" - [[Bag]] \"}]}\n```")
+    assert fenced.len() == 1 && fenced[0].title == "Trip" && fenced[0].text == "- [[Bag]]"
+    assert drafts("[{\"title\":\"A\",\"text\":\"x\"}]").len() == 1
+    assert drafts("{\"memories\":[]}").len() == 0
+    let mixed = drafts("{\"memories\":[{\"title\":\"a|b\",\"text\":\"x\"},{\"title\":\"\",\"text\":\"x\"},{\"title\":\"Empty\",\"text\":\" \"},{\"title\":5,\"text\":\"x\"},{\"text\":\"x\"},7,{\"title\":\"Ok\",\"text\":\"x\"},{\"title\":\"ok\",\"text\":\"y\"}]}")
+    assert mixed.len() == 1 && mixed[0].title == "Ok"
+    let many = "{\"memories\":["
+    for i in 0..30 {
+        if i > 0 { many.push(",") }
+        many.push("{\"title\":\"T$i\",\"text\":\"x\"}")
+    }
+    many.push("]}")
+    assert drafts(many).len() == MAX_PROPOSED
+    for bad in ["", "no", "{\"memories\":1}", "{\"memories\":[{\"title\":\"a\"", "{}", "\"memories\""] {
+        assert drafts_of(bad).is_none()
+    }
+}
+
+test "a search of the chat uses different longer words" {
+    assert query_words("The cat, the Madurai trip; the Madurai train! a1") == "Madurai trip train"
+    assert query_words("மதுரை பயணம்") == "மதுரை பயணம்"
+    assert organize_text([], "x").contains("(none)") && organize_text(["A"], "x").contains("- A\n")
+}
+
+test "an address must be https, or http on this machine or a private network" {
+    for good in ["https://example.com/v1", "http://localhost:11434/v1", "http://127.0.0.1/v1/", "http://10.1.2.3:8000",
+        "http://172.31.0.1", "http://192.168.1.5/v1", "http://100.100.1.1:1234/v1", "http://[::1]:8080/v1", "http://[fd7a:115c::1]/v1"] {
+        assert (try checked_address(good)).is_ok()
+    }
+    for bad in ["http://example.com", "http://172.32.0.1", "http://100.128.0.1", "http://8.8.8.8", "http://localhost.evil.example",
+        "ftp://localhost", "localhost:1234", "https://", "https://a@b.example", "http://127.0.0.1@evil.example", "https://x.example/v1?key=1",
+        "https://x.example/#a", "https://x y", "http://::1/", "http://[evil]/", "http://127.0.0.1.evil.example"] {
+        assert (try checked_address(bad)).is_err()
+    }
+    assert checked_address(" https://x.example/v1/ ")? == "https://x.example/v1"
+}
+
+test "keys and model names are plain, and only a key's end is shown" {
+    assert checked_key(" abc123 ")? == "abc123"
+    assert (try checked_key("a b")).is_err() && (try checked_key("a\nX-Evil: 1")).is_err()
+    assert checked_model("gemini", "models/gemini-x")? == "gemini-x"
+    assert (try checked_model("gemini", "a/../b")).is_err()
+    assert checked_model("nvidia", "nvidia/m-1:free")? == "nvidia/m-1:free"
+    assert key_end("abcd") == "" && key_end("abcdefgh") == "efgh"
+}
+
+test "the settings file is private and replaced whole" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("arivu-ai-")?
+        defer { temp.close() ?? () }
+        let s = load_ai(temp.path())
+        assert s.active == "" && chosen(s, "gemini").is_some()
+        s.put(Saved { id: "gemini", key: "one", model: "", base_url: "" })
+        s.active = "gemini"
+        save_ai(temp.path(), s)?
+        s.put(Saved { id: "gemini", key: "two", model: "", base_url: "" })
+        save_ai(temp.path(), s)?
+        let path = settings_path(temp.path())
+        assert std.sys.Fs.stat(path)?.mode % 512 == 384
+        let read = load_ai(temp.path())
+        assert read.active == "gemini" && read.providers.len() == 1 && read.of("gemini").key == "two"
+        assert std.sys.Fs.list(temp.path())?.len() == 1
+        std.sys.write_text(path, "{broken")?
+        assert load_ai(temp.path()).providers.len() == 0
+    }
+}
+
+test "job files are private, and a restart fails the interrupted job" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("arivu-jobs-")?
+        defer { temp.close() ?? () }
+        let dir = job_dir(temp.path())
+        std.sys.Fs.make_dir_all(dir)?
+        write_private("$dir/41.compact", "")?
+        write_private("$dir/41.request", "{}")?
+        std.sys.write_text("$dir/41.out", "half")?
+        assert std.sys.Fs.stat("$dir/41.request")?.mode % 512 == 384
+        let j = Jobs.open(temp.path())?
+        assert j.last_id == 41 && !j.running() && j.compact.is_some() && j.organize.is_none()
+        if j.compact is .Some(job) { assert job.id == 41 && job.state is .Failed { .. } }
+        assert std.sys.Fs.list(dir)?.len() == 0
+        assert j.active().is_none() && Jobs.off().active().is_none()
+    }
+}
+
+test "a long list from a model is read in one pass" {
+    let many = "{\"memories\":["
+    for i in 0..320000 { many.push("1,") }
+    many.push("{\"title\":\"Last\",\"text\":\"x\"}]}")
+    let found = drafts(many)
+    assert found.len() == 1 && found[0].title == "Last"
+}
+
+test "a very long address is refused before anything is done with it" {
+    let long = "https://x.example"
+    for i in 0..400000 { long.push("/") }
+    assert (try checked_address(long)).is_err()
+}
+
+test "only a running job keeps its files" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("arivu-sweep-")?
+        defer { temp.close() ?? () }
+        let dir = job_dir(temp.path())
+        std.sys.Fs.make_dir_all(dir)?
+        for name in ["7.compact", "7.out", "6.out", "6.done", "stray"] { std.sys.write_text("$dir/$name", "x")? }
+        let j = Jobs { state: temp.path().clone(), trial: .None, compact: .Some(Job { id: 7, state: .Running { since_ns: 0 } }), organize: .None, last_id: 7 }
+        j.sweep()
+        assert std.sys.Fs.list(dir)?.len() == 2 && std.sys.Fs.exists("$dir/7.out")?
+        j.compact = .None
+        j.sweep()
+        assert std.sys.Fs.list(dir)?.len() == 0
+    }
+}

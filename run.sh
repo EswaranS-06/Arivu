@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # Builds Arivu if the source changed, then runs it: ./run.sh, or ./run.sh key list.
-# Settings: ARIVU_BIND, ARIVU_STATE, ARIVU_SITE, ARIVU_HTTPS, ARIVU_HOST, ARIVU_MODEL,
-# ARIVU_COMPACT_CMD, ARIVU_COMPACT_ENV.
+# Settings: ARIVU_BIND, ARIVU_STATE, ARIVU_SITE, ARIVU_HTTPS, ARIVU_HOST, ARIVU_MODEL.
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
 export PATH="$HOME/.local/share/arivu-blood/bin:$PATH"
