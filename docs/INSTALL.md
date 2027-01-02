@@ -6,6 +6,7 @@ The README has the short way. This page explains each part, and covers other sys
 
 - [What gets installed](#what-gets-installed)
 - [Which systems work](#which-systems-work)
+- [Run it in Docker](#run-it-in-docker)
 - [Install, step by step](#install-step-by-step)
 - [Keep it running](#keep-it-running)
 - [Use it from other computers](#use-it-from-other-computers)
@@ -50,6 +51,38 @@ ln -sf "$(command -v clang++-19)" ~/.local/share/arivu-blood/bin/clang++
 ```
 
 On ARM or macOS, use the same steps as in the README, with the file for your system. Take its name from the [Blood 0.0.30 download page](https://github.com/anomalyco/blood/releases/tag/v0.0.30). On macOS, `sha256sum` is called `shasum -a 256`.
+
+## Run it in Docker
+
+The image holds the program, the website, the search model and the few system files they need. It is about 32 MB unpacked (22 MB to download), and it runs as an ordinary user, not as root.
+
+Build it on the computer that will run it. You need Docker, and [Blood as in the README](../README.md#start-in-5-steps), because the program is built outside the image:
+
+```bash
+cd ~/arivu
+tools/docker-build.sh
+docker compose up -d
+docker compose exec arivu /opt/arivu/arivu password
+```
+
+Then open `http://127.0.0.1:9010`.
+
+- [Make the search model](#search-by-meaning) before you build, to have search by meaning. Without it the image searches by words only.
+- Your memories are in the Docker volume `arivu_arivu-state`, not in the folder `state`. A new volume starts empty. **`docker compose down -v` deletes it.**
+- The port is open to this computer only. To use a [Tailscale](#use-it-from-other-computers) address, change `127.0.0.1` in `docker-compose.yml`. Inside the image Arivu listens on `0.0.0.0`, which is safe only because of that line.
+- For a public address, set `ARIVU_PUBLIC_URL`, `ARIVU_HTTPS` or `ARIVU_HOST` before `docker compose up -d`.
+- Keys: `docker compose exec arivu /opt/arivu/arivu key add "My laptop"`.
+- Backup: stop Arivu, then copy the whole folder out:
+
+  ```bash
+  docker compose stop
+  docker compose cp arivu:/state ./arivu-state-copy
+  docker compose start
+  ```
+
+  The copy holds your memories and AI keys. Keep it private.
+- Update: `git pull`, `tools/docker-build.sh`, `docker compose up -d`.
+- Linux on ARM (`arm64`): run the same steps on the ARM computer, with Blood for ARM. The libraries are picked to match. Not tested.
 
 ## Install, step by step
 

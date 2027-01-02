@@ -136,8 +136,27 @@ test "codes: taken once, gone when run out, and few are kept" {
     assert codes.take("c0", 10).is_none() && codes.take("c99", 10).is_some()
 }
 
+fn ticket(fingerprint: str, expires_ns: u64) -> Ticket {
+    Ticket { fingerprint: fingerprint.clone(), request: "", write: false, expires_ns, approved: "" }
+}
+
+test "tickets: taken once, gone after ten minutes, and few are kept" {
+    let tickets = Tickets {}
+    let made: u64 = 5
+    tickets.keep(ticket("a", made + TICKET_NS), made)
+    assert tickets.take("a", made + TICKET_NS).is_none()
+    assert TICKET_NS == 600000000000
+    tickets.keep(ticket("a", made + TICKET_NS), made)
+    assert tickets.take("b", made).is_none()
+    assert tickets.take("a", made + TICKET_NS - 1).is_some()
+    assert tickets.take("a", made).is_none()
+    for i in 0..100 { tickets.keep(ticket("t$i", 100), 10) }
+    assert tickets.list.len() == MAX_CODES
+    assert tickets.take("t0", 10).is_none() && tickets.take("t99", 10).is_some()
+}
+
 test "the public name serves only what signing in needs" {
-    for path in ["/oauth/authorize", "/oauth/token", "/.well-known/oauth-authorization-server", "/api/oauth/ask", "/api/login/connect", "/connect.js"] {
+    for path in ["/oauth/authorize", "/oauth/token", "/.well-known/oauth-authorization-server", "/api/oauth/ask", "/api/login/connect", "/api/login/continue", "/connect.js", "/guide.js", "/guides.js"] {
         assert is_public_path(path)
     }
     for path in ["/", "/index.html", "/app.js", "/api/login", "/api/session", "/api/memories", "/api/connections", "/api/oauth"] {

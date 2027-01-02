@@ -20,6 +20,8 @@ python3 -I tests/web/run_oauth.py "$e2e/arivu"
 python3 -I tests/quality/run_quality.py "$e2e/arivu"
 # A backup while the server saves, and a restore into an empty folder.
 python3 -I tests/ops/run_backup.py "$e2e/arivu"
+# The "Start here" memory is made once.
+python3 -I tests/ops/run_start_here.py "$e2e/arivu"
 # The pages' Markdown reader. It is the only check that needs Node.
 if command -v node >/dev/null; then
     node tests/web/markdown_test.mjs

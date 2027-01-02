@@ -127,6 +127,14 @@ fn search(mut store: core.Store, args: std.json.DocNode) -> mcp.Tool.Result
         return ok(none)
     }
     let data = ""
+    // Listing the newest: say where to begin, if that memory is not among them.
+    if wanted.trim().is_empty() && store.find(START_TITLE)? is .Some(start) {
+        let listed = false
+        for i in 0..hits.len() {
+            if hits[i].id == start { listed = true }
+        }
+        if !listed { data.push("[id $start] $START_TITLE\n  Read this first: how to use this memory.\n") }
+    }
     let shown: u64 = 0
     for i in 0..hits.len() {
         // Titles hold no line breaks and snippets have none left, so a memory

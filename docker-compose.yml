@@ -1,0 +1,22 @@
+# First run tools/docker-build.sh, then: docker compose up -d
+services:
+  arivu:
+    build: .
+    image: arivu:latest
+    restart: unless-stopped
+    # This computer only. To use a Tailscale address, put it in place of 127.0.0.1.
+    ports:
+      - "127.0.0.1:9010:9010"
+    volumes:
+      - arivu-state:/state
+    # Passed on only if set where you run docker compose.
+    environment:
+      - ARIVU_HOST
+      - ARIVU_HTTPS
+      - ARIVU_PUBLIC_URL
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+volumes:
+  arivu-state:

@@ -18,6 +18,35 @@ pub fn Store.create(mut s: Store, actor: Actor, title: str, text: str) -> Writte
     }?
 }
 
+/// The setting that says the first memory was made, or was not needed.
+const START_SETTING: str = "start_here"
+
+/// Makes the "Start here" memory, once for the life of the memory file: one that
+/// was removed or renamed stays so, and a memory that already has the title is
+/// left as it is. `true`: it was made now.
+pub fn Store.start_here(mut s: Store, title: str, text: str) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let stored = clean_title(title)?
+    check_size(text)?
+    check_links(text, "")?
+    s.heal()?
+    if stored_setting(mut s.db, START_SETTING)?.is_some() { return false }
+    write(mut s.db, s.model) { mut db =>
+        // Looked at again: another process may have made it meanwhile.
+        let make = stored_setting(mut db, START_SETTING)?.is_none() && live_with_title(mut db, stored)?.is_none()
+        if make {
+            let ctx = begin_change(mut db, .Owner, .Create, .None)?
+            let state = State { title: stored.clone(), text: text.clone(), trashed: .None, merged_into: .None }
+            let _ = create_memory(mut db, ctx, state)?
+            set_touched(mut db, ctx, 1)?
+        }
+        let _ = exec(mut db, "INSERT OR IGNORE INTO setting (name, value) VALUES (?, '1')", [txt(START_SETTING)])?
+        make
+    }?
+}
+
 /// The edit that keeps a live memory live with this title and text.
 fn live_edit(id: i64, title: str, text: str) -> Edit {
     let state = State { title: title.clone(), text: text.clone(), trashed: .None, merged_into: .None }

@@ -483,6 +483,8 @@ fn Web.api(mut w: Web, mut store: core.Store, path: str, req: http.Request) -> h
                 w.ask(mut store, req)?
             } else if what == "login" && parts[3] == "connect" && post {
                 w.connect(mut store, req)?
+            } else if what == "login" && parts[3] == "continue" && post {
+                w.proceed(mut store, req)?
             } else if what == "trash" && parts[3] == "empty" && post {
                 let _ = object_of(req, [])?
                 let emptied = store.empty_trash(owner())?

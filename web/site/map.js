@@ -1,9 +1,9 @@
 // The Map page, drawn on canvas.
-import { get } from '/api.js';
-import { h, notice, toast } from '/ui.js';
-import { FONT, short, colours, prepare, onLook, taken, label } from '/minimap.js';
+import { get } from './api.js';
+import { h, notice, toast } from './ui.js';
+import { FONT, short, colours, prepare, onLook, taken, label } from './minimap.js';
 
-export { miniMap } from '/minimap.js';
+export { miniMap } from './minimap.js';
 
 const LARGE = 500;         // Above this the map starts from one memory.
 const MORE = 300;          // How many "Show more" adds.

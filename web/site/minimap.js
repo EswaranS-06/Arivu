@@ -1,7 +1,7 @@
 // The small "Nearby" map of one memory and its direct links, and the drawing
 // helpers it shares with the Map page (map.js). Apart, so that opening a memory
 // does not load the whole map.
-import { h } from '/ui.js';
+import { h } from './ui.js';
 
 export const FONT = "'Schibsted Grotesk', system-ui, sans-serif";
 

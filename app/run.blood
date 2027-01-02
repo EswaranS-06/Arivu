@@ -35,6 +35,25 @@ fn load_model(mut store: core.Store, path: str)
     }
 }
 
+/// The first memory: how an AI should use Arivu. Its text is a file of the
+/// website folder, so that it is installed with the pages.
+fn add_start_here(mut store: core.Store, site: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let path = std.path.join(site, "start-here.md")
+    try {
+        let text = std.sys.Fs.read_text(path)?
+        if store.start_here(mcp_tools.START_TITLE, text)? { std.sys.Stdio.eprintln("event=start_here_added") }
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("arivu: no $path, so the \"Start here\" memory was not added")
+        std.Malformed { .. } => std.sys.Stdio.eprintln("arivu: $path is not text")
+        e => {
+            let code = e.code()
+            std.sys.Stdio.eprintln("event=start_here_failed code=$code")
+        }
+    }
+}
+
 fn serve(settings: Settings) -> u8
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.sys.Process, std.sys.Stdio }
 {
@@ -63,6 +82,7 @@ fn serve(settings: Settings) -> u8
             core.close(move store)
             return 1
         }
+        add_start_here(mut store, settings.site)
         // Said only once the port and the memory file are known to be usable.
         if site.len() == 0 { std.sys.Stdio.eprintln("arivu: no website files in ${settings.site}. Set ARIVU_SITE to the web/site folder.") }
         // If the job folder cannot be read, jobs are off; the rest works.

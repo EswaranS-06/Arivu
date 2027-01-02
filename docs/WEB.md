@@ -72,7 +72,7 @@ An error is `{"error":{"code":"...","message":"Plain words"}}` with a matching H
 
 Only when `ARIVU_PUBLIC_URL` (an `https` address with no path) is set. Without it none of these addresses exist and nothing else changes. Code: `web/oauth.blood`, `core/oauth.blood`; checks: `tests/web/run_oauth.py`.
 
-The public name serves only these, `/mcp`, `/healthz` and the permission page's files (`connect.html`, `connect.js`, `ui.js`, `style.css`, `pages.css`, `font.woff2`, `icons.svg`), unless it is also listed in `ARIVU_HOST`.
+The public name serves only these, `/mcp`, `/healthz` and the permission page's files (`connect.html`, `connect.js`, `guide.js`, `guides.js`, `ui.js`, `style.css`, `pages.css`, `font.woff2`, `icons.svg`), unless it is also listed in `ARIVU_HOST`.
 
 | Request | What |
 |---|---|
@@ -82,7 +82,10 @@ The public name serves only these, `/mcp`, `/healthz` and the permission page's 
 | `GET /oauth/authorize` | The permission page, `connect.html` |
 | `POST /oauth/token` | `authorization_code` and `refresh_token`, form encoded |
 | `POST /api/oauth/ask` `{"request"}` | `request` is the query of the permission page. `{"app","host","known","local","may_write"}`, or 400 `bad_app`, sometimes with `"back"`: where to tell the app |
-| `POST /api/login/connect` `{"request","password","access":"read"\|"write"}` or `{"request","deny":true}` | `{"redirect"}`. Wrong password and waiting as for `/api/login`; strangers on the public name are counted apart |
+| `POST /api/login/connect` `{"request","password","access":"read"\|"write"}` or `{"request","deny":true}` | `{"ticket","seconds":600}`, or for `deny` `{"redirect"}`. Wrong password and waiting as for `/api/login`; strangers on the public name are counted apart |
+| `POST /api/login/continue` `{"request","ticket"}` or with `"cancel":true` | `{"redirect"}` with the code (or `access_denied`). 400 `expired`: ask for the password again |
+
+After the password, the permission page shows the setup guide (`guide.js`, texts in `guides.js`) with **Continue**. A ticket works once, for 10 minutes, only for the exact `request` it was given for, and not after the password changes. At most 20 wait; a restart ends them. No code exists before Continue.
 
 Codes work once, for 2 minutes. A code used twice turns its connection off. Access tokens last 1 hour. A refresh token works once and ends after 90 days unused; used again more than a minute later, it turns the connection off. Tokens are stored only as SHA-256. Apps that signed in also see the tools `search` and `fetch`. A new website password turns every such connection off. A connection renews at most 10 times an hour (429). At most 50 live connections share a name; ones that can no longer renew are turned off first, then `connect` answers 409 `too_many_apps`.
 

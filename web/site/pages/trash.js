@@ -1,6 +1,6 @@
 // Removed memories: bring them back, or delete them for good.
-import { get, post } from '/api.js';
-import { h, time, toast, confirmBox, notice, changed, moreButton, bringBack } from '/ui.js';
+import { get, post } from '../api.js';
+import { h, time, toast, confirmBox, notice, changed, moreButton, bringBack } from '../ui.js';
 
 export async function show(root) {
   document.title = 'Trash - Arivu';

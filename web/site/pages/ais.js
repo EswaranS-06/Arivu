@@ -1,5 +1,6 @@
 // "Connected AIs": see which AI uses Arivu, connect a new one, turn one off.
 import { h, time, toast, confirmBox, copyText, notice, changed } from '../ui.js';
+import { guideTabs } from '../guide.js';
 import { get, post } from '../api.js';
 
 const POLL_MS = 5000;
@@ -16,8 +17,10 @@ export async function show(root) {
   const title = h('h1', { tabindex: '-1' }, 'Connected AIs');
   const listPlace = h('div', { class: 'list-place', tabindex: '-1' }, loading());
   const keyPlace = h('div', {});
-  const appPlace = h('div', {});
+  const guidePlace = h('div', {});
   let publicUrl = null;         // set when apps can sign in (ARIVU_PUBLIC_URL)
+  let freshKey = null;          // the key on screen, filled into the guide
+  let tab = 'claude-web';
   const form = connectForm();
 
   root.replaceChildren(h('div', { class: 'in' }, title,
@@ -26,9 +29,26 @@ export async function show(root) {
     h('section', { class: 'add', 'aria-labelledby': 'connect-title' },
       h('h2', { id: 'connect-title', class: 'sec' }, 'Connect another AI'),
       form, keyPlace),
-    appPlace));
+    h('section', { class: 'add', 'aria-labelledby': 'guide-title' },
+      h('h2', { id: 'guide-title', class: 'sec' }, 'Set up your AI'),
+      h('p', {}, 'Connect the app, then give it the instruction prompt, so that it reads and saves memories by itself.'),
+      guidePlace)));
   title.focus();
+  showGuide();
   load();
+
+  function showGuide() {
+    guidePlace.replaceChildren(guideTabs({ selected: tab, values: valuesFor, onChoose: id => { tab = id; } }));
+  }
+
+  // Apps on the web sign in through the public address and need no key.
+  function valuesFor(guide) {
+    const web = guide.id.endsWith('-web');
+    let hint = null;
+    if (web && !publicUrl) hint = 'Apps on the web need a public https address first. See docs/TUNNEL.md.';
+    else if (!web && !freshKey) hint = 'YOUR_KEY stands for a key. Make one above and it is filled in here.';
+    return { url: `${(web && publicUrl) || location.origin}/mcp`, key: freshKey ?? 'YOUR_KEY', hint };
+  }
 
   // Ask the server every 5 seconds, only while a new AI has not been used yet.
   function watch(id) {
@@ -58,8 +78,10 @@ export async function show(root) {
 
   async function refresh() {
     const data = await get('/connections');
-    publicUrl = data.public_url;
-    showApps();
+    if (data.public_url !== publicUrl) {
+      publicUrl = data.public_url;
+      showGuide();
+    }
     const text = JSON.stringify(data.items);
     if (text === last) return;
     last = text;
@@ -71,14 +93,6 @@ export async function show(root) {
     }
     if (!waiting.size) stopWatching();
     draw();
-  }
-
-  function showApps() {
-    if (!publicUrl || appPlace.firstChild) return;
-    appPlace.replaceChildren(h('section', { class: 'add', 'aria-labelledby': 'apps-title' },
-      h('h2', { id: 'apps-title', class: 'sec' }, 'Claude on the web and ChatGPT'),
-      h('p', {}, 'These connect without a key. In the app, add a custom connector with this address. It opens a page of Arivu that asks for your password.'),
-      codeBlock(`${publicUrl}/mcp`, 'the public address')));
   }
 
   function draw() {
@@ -120,7 +134,11 @@ export async function show(root) {
       await post(`/connections/${c.id}/off`);
       toast(`${c.name} is turned off.`);
       waiting.delete(c.id);
-      if (shownKey === c.id) keyPlace.replaceChildren();   // never leave a dead key to copy
+      if (shownKey === c.id) {                              // never leave a dead key to copy
+        keyPlace.replaceChildren();
+        freshKey = null;
+        showGuide();
+      }
       changed();
       await refresh();
     } catch (err) {
@@ -179,17 +197,14 @@ export async function show(root) {
   }
 
   function showKey(made) {
-    const address = `${location.origin}/mcp`;
+    freshKey = made.key;
+    showGuide();
     const heading = h('h3', { id: 'key-title', tabindex: '-1' }, `Your key for ${made.name}`);
     keyPlace.replaceChildren(h('section', { class: 'keyed', 'aria-labelledby': 'key-title' },
       heading,
       h('p', {}, 'Copy this key now. It is shown only now. Arivu cannot show it again. Anyone with this key can use Arivu as this AI, so keep it private.'),
       codeBlock(made.key, 'the key'),
-      h('p', { class: 'hint' }, 'This page checks every 5 seconds. It shows Working as soon as the AI makes its first call.'),
-      publicUrl
-        ? h('p', {}, 'Claude on the web and ChatGPT need no key. See the section below.')
-        : h('p', {}, 'ChatGPT and the Claude website need a public address first. See docs/TUNNEL.md.'),
-      setupTabs(address, made.key)));
+      h('p', { class: 'hint' }, 'The key is filled into the steps under Set up your AI. This page checks every 5 seconds and shows Working as soon as the AI makes its first call.')));
     heading.focus();
   }
 }
@@ -210,126 +225,8 @@ function statusCell(c) {
   return h('span', { class: label === 'Working' ? 'st' : 'st w' }, h('i', { 'aria-hidden': 'true' }), label);
 }
 
-function codeBlock(text, name, multi = false) {
+function codeBlock(text, name) {
   return h('div', { class: 'code' },
-    h('code', { class: multi ? 'multi' : null }, text),
+    h('code', {}, text),
     h('button', { class: 'btn p', 'aria-label': `Copy ${name}`, onclick: () => copyText(text) }, 'Copy'));
-}
-
-const para = text => h('p', {}, text);
-
-/** The exact steps for each app, from docs/CONNECT.md, with the address and key filled in. */
-function setupTabs(address, key) {
-  const tabs = [
-    ['claude-code', 'Claude Code', claudeCode],
-    ['claude-desktop', 'Claude Desktop', claudeDesktop],
-    ['codex', 'Codex', codex],
-    ['opencode', 'OpenCode', openCode],
-    ['antigravity', 'Antigravity', antigravity],
-    ['another-app', 'Another app', anotherApp],
-  ];
-  const panel = h('div', { role: 'tabpanel', id: 'setup-panel', tabindex: '0' });
-  const buttons = tabs.map(([id, label], i) => h('button', {
-    role: 'tab', id: `tab-${id}`, 'aria-controls': 'setup-panel', 'aria-selected': 'false', tabindex: '-1',
-    onclick: () => choose(i), onkeydown: keys,
-  }, label));
-
-  function choose(i) {
-    buttons.forEach((b, j) => {
-      b.setAttribute('aria-selected', String(i === j));
-      b.tabIndex = i === j ? 0 : -1;
-    });
-    panel.setAttribute('aria-labelledby', buttons[i].id);
-    panel.replaceChildren(...tabs[i][2](address, key));
-  }
-
-  function keys(event) {
-    const n = buttons.length;
-    const i = buttons.indexOf(event.currentTarget);
-    const next = { ArrowRight: (i + 1) % n, ArrowLeft: (i - 1 + n) % n, Home: 0, End: n - 1 }[event.key];
-    if (next === undefined) return;
-    event.preventDefault();
-    choose(next);
-    buttons[next].focus();
-  }
-
-  choose(0);
-  return [h('div', { class: 'tabs', role: 'tablist', 'aria-label': 'Choose your app' }, buttons), panel];
-}
-
-function claudeCode(url, key) {
-  return [
-    para('Run this once in your terminal. It adds Arivu for all your projects.'),
-    codeBlock(`claude mcp add --transport http --scope user arivu ${url} --header 'Authorization: Bearer ${key}'`, 'the Claude Code command'),
-    para('Check that it works:'),
-    codeBlock('claude mcp list', 'the check command'),
-    para('Then start claude and type /mcp. Arivu should show a checkmark and its tools.'),
-    para('For one project only, put this file at the top of the project as .mcp.json:'),
-    codeBlock(JSON.stringify({ mcpServers: { arivu: { type: 'http', url, headers: { Authorization: `Bearer ${key}` } } } }, null, 2), 'the project file', true),
-  ];
-}
-
-function claudeDesktop(url, key) {
-  const config = { mcpServers: { arivu: {
-    command: 'npx',
-    args: ['-y', 'mcp-remote@0.21.4', url, '--allow-http', '--header', 'Authorization:${AUTH_HEADER}'],
-    env: { AUTH_HEADER: `Bearer ${key}` },
-  } } };
-  return [
-    h('ol', { class: 'steps' },
-      h('li', {}, 'Install ', h('a', { href: 'https://nodejs.org', target: '_blank', rel: 'noopener noreferrer' }, 'Node.js'), ' version 18 or newer.'),
-      h('li', {}, 'In Claude Desktop, open Settings, then Developer, then Edit Config. This opens the file claude_desktop_config.json.'),
-      h('li', {}, 'Put this in that file. If the file already has other servers, add only the "arivu" part.',
-        codeBlock(JSON.stringify(config, null, 2), 'the Claude Desktop settings', true)),
-      h('li', {}, 'Close Claude Desktop completely, then open it again.')),
-    h('p', { class: 'hint' }, 'The key is in this file as plain text, so do not share the file. This setup is not tested in Claude Desktop yet.'),
-  ];
-}
-
-function codex(url, key) {
-  return [
-    para('First, set the key in the terminal you will start Codex from:'),
-    codeBlock(`export ARIVU_KEY="${key}"`, 'the key setting'),
-    para('Then open the file ~/.codex/config.toml (create it if it is missing) and add:'),
-    codeBlock(`[mcp_servers.arivu]\nurl = "${url}"\nbearer_token_env_var = "ARIVU_KEY"`, 'the Codex settings', true),
-    para('Check that it works:'),
-    codeBlock('codex mcp list', 'the check command'),
-    para('Then start codex and type /mcp. Arivu should be listed as active.'),
-    h('p', { class: 'hint' }, 'The export line lasts until you close that terminal window.'),
-  ];
-}
-
-function openCode(url, key) {
-  const config = { $schema: 'https://opencode.ai/config.json', mcp: { servers: { arivu: {
-    type: 'remote', url, oauth: false, headers: { Authorization: 'Bearer {env:ARIVU_KEY}' },
-  } } } };
-  return [
-    para('First, set the key in the terminal you will start OpenCode from:'),
-    codeBlock(`export ARIVU_KEY="${key}"`, 'the key setting'),
-    para('In your project folder, create the file opencode.jsonc and add:'),
-    codeBlock(JSON.stringify(config, null, 2), 'the OpenCode settings', true),
-    para('Check that it works:'),
-    codeBlock('opencode mcp list', 'the check command'),
-    para('Arivu should show connected. If it says needs authentication, check that "oauth": false is there.'),
-  ];
-}
-
-function antigravity(url, key) {
-  return [
-    para('Open the file ~/.gemini/config/mcp_config.json. In the app you can click Copy Config File Path in the MCP Servers header to find it. Add:'),
-    codeBlock(JSON.stringify({ mcpServers: { arivu: { serverUrl: url, headers: { Authorization: `Bearer ${key}` } } } }, null, 2), 'the Antigravity settings', true),
-    h('p', { class: 'hint' }, 'This file holds the key as plain text. Keep it private.'),
-    para('Check that it works: in the app, open Plugins, then Installed, then MCP Servers. A green dot means it is connected. In the terminal you can also run agy mcp list.'),
-  ];
-}
-
-function anotherApp(url, key) {
-  return [
-    para('Look in the app\u2019s settings for "MCP servers", "connectors" or "tools". Fill in:'),
-    h('p', {}, h('b', {}, 'Type: '), 'HTTP, also called "Streamable HTTP". Not SSE.'),
-    h('p', {}, h('b', {}, 'Address (URL)')), codeBlock(url, 'the address'),
-    h('p', {}, h('b', {}, 'Header name')), codeBlock('Authorization', 'the header name'),
-    h('p', {}, h('b', {}, 'Header value')), codeBlock(`Bearer ${key}`, 'the header value'),
-    h('p', { class: 'hint' }, 'If the app can only start a program, see docs/CONNECT.md. An app that only offers a login (OAuth) needs the public address.'),
-  ];
 }

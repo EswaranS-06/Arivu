@@ -1,6 +1,6 @@
 // Who did what and when, newest first, with Undo.
-import { get, post } from '/api.js';
-import { h, time, toast, notice, changed, moreButton } from '/ui.js';
+import { get, post } from '../api.js';
+import { h, time, toast, notice, changed, moreButton } from '../ui.js';
 
 const VERBS = {
   create: 'Created', update: 'Changed', alter: 'Edited part of the text', append: 'Added text', rename: 'Renamed',

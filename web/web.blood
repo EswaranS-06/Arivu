@@ -26,10 +26,11 @@ pub struct Web {
     /// `ARIVU_PUBLIC_URL`: apps may sign in. `.None`: none of that exists.
     priv apps: Option<Apps>,
     priv codes: Codes,
+    priv tickets: Tickets,
 }
 
 pub fn Web.new(move site: Site, https: bool, move hosts: Vec<str> = [], move jobs: Jobs = Jobs.off(), move apps: Option<Apps> = .None) -> Web {
-    Web { site, guards: Guards {}, https, hosts, jobs, apps, codes: Codes {} }
+    Web { site, guards: Guards {}, https, hosts, jobs, apps, codes: Codes {}, tickets: Tickets {} }
 }
 
 /// What apps' tokens are made for, if apps may sign in.
@@ -152,7 +153,7 @@ fn refusal(mut store: core.Store, path: str, req: http.Request, apps: bool) -> O
         return .Some(refuse(403, "forbidden", "This request did not come from Arivu's own page."))
     }
     // An app being signed in: the password itself is asked for there.
-    if apps && req.method() is .Post && (path == "/api/oauth/ask" || path == "/api/login/connect") { return .None }
+    if apps && req.method() is .Post && (path == "/api/oauth/ask" || path == "/api/login/connect" || path == "/api/login/continue") { return .None }
     // Only these two may be called without a session, each by its own method: any
     // other request is refused before its body is read.
     if (path == "/api/session" && reads(req)) || (path == "/api/login" && req.method() is .Post) { return .None }
@@ -192,7 +193,7 @@ pub fn Web.head(mut w: Web, mut store: core.Store, req: http.Request) -> Option<
     if !is_api(path) || reads(req) { return .Some(w.handle(mut store, req)) }
     if w.answers(req, path) is .Some(answer) { return .Some(answer) }
     if refusal(mut store, path, req, w.apps.is_some()) is .Some(answer) { return .Some(answer) }
-    let small = path == "/api/login" || path == "/api/logout" || path == "/api/login/connect" || path == "/api/oauth/ask"
+    let small = path == "/api/login" || path == "/api/logout" || path == "/api/login/connect" || path == "/api/login/continue" || path == "/api/oauth/ask"
     if small && large {
         return .Some(refuse(413, "too_large", "That request is too large."))
     }

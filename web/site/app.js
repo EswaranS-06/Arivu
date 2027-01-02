@@ -1,6 +1,6 @@
 // Start, sign-in state, side bar, routes and keyboard keys.
-import { get, post } from '/api.js';
-import { h, icon, toast, confirmBox, notice, moreButton } from '/ui.js';
+import { get, post } from './api.js';
+import { h, icon, toast, confirmBox, notice, moreButton } from './ui.js';
 
 const side = document.querySelector('.side');
 const main = document.getElementById('main');
@@ -37,7 +37,7 @@ let moreRows;
 const link = (hash, name, label, ...extra) => h('a', { class: 'row', href: hash, 'data-to': name }, icon(extra.shift()), label, ...extra);
 
 async function search() {
-  try { (await import('/quick.js')).openQuick(); }
+  try { (await import('./quick.js')).openQuick(); }
   catch { toast('Search could not be opened. Reload the page and try again.'); }
 }
 
@@ -133,8 +133,8 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden) refr
 
 /* Routes */
 const PAGES = {
-  memory: '/pages/memory.js', new: '/pages/memory.js', map: '/map.js', changes: '/pages/changes.js',
-  ais: '/pages/ais.js', paste: '/pages/paste.js', copy: '/pages/copy.js', trash: '/pages/trash.js', settings: '/pages/settings.js',
+  memory: './pages/memory.js', new: './pages/memory.js', map: './map.js', changes: './pages/changes.js',
+  ais: './pages/ais.js', paste: './pages/paste.js', copy: './pages/copy.js', trash: './pages/trash.js', settings: './pages/settings.js',
 };
 const TITLES = { new: 'New memory', map: 'Map', changes: 'Changes', ais: 'Connected AIs', paste: 'Paste a chat', copy: 'Copy for an AI', trash: 'Trash', settings: 'Settings', memories: 'Memories', more: 'More' };
 
@@ -301,7 +301,7 @@ async function signIn(session) {
   loaded = false;
   const root = h('div', { class: 'page' });
   place(root);
-  const page = await import('/pages/signin.js');
+  const page = await import('./pages/signin.js');
   if (mine !== turn) return;
   current.cleanup = await page.show(root, { passwordSet: session?.password_set !== false, done: enter });
 }

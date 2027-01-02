@@ -1,8 +1,8 @@
 // The editor: a title, a plain text box that grows, [[ suggestions, a preview,
 // a draft kept in this browser, and what to do when two people changed one memory.
-import { get, post, put, query } from '/api.js';
-import { h, confirmBox, time } from '/ui.js';
-import { render, links } from '/markdown.js';
+import { get, post, put, query } from './api.js';
+import { h, confirmBox, time } from './ui.js';
+import { render, links } from './markdown.js';
 
 let editors = 0;
 

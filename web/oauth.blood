@@ -14,6 +14,8 @@ namespace web
 const CODE_NS: u64 = 120000000000
 /// Codes exist only after the owner's password, so this is never reached by a stranger.
 const MAX_CODES: u64 = 20
+/// How long the owner may read the setup guide before pressing Continue.
+const TICKET_NS: u64 = 600000000000
 const MAX_REDIRECTS: u64 = 5
 const MAX_REDIRECT_BYTES: u64 = 300
 /// All return addresses together, so that the client id stays short.
@@ -42,6 +44,59 @@ struct Code {
 
 /// The codes waiting to be used. Held in memory: a restart ends them.
 struct Codes { list: Vec<Code> = [] }
+
+/// The owner's "Allow", waiting for Continue. It stands in for the password for
+/// one use, for the one request it was given for. No code exists yet.
+struct Ticket {
+    fingerprint: str,
+    /// The fingerprint of the whole request.
+    request: str,
+    write: bool,
+    expires_ns: u64,
+    /// The password record the owner was checked against.
+    approved: str,
+}
+
+/// Held in memory: a restart ends them.
+struct Tickets { list: Vec<Ticket> = [] }
+
+fn copy_ticket(t: Ticket) -> Ticket {
+    Ticket {
+        fingerprint: t.fingerprint.clone(),
+        request: t.request.clone(),
+        write: t.write,
+        expires_ns: t.expires_ns,
+        approved: t.approved.clone(),
+    }
+}
+
+/// Adds a ticket, forgetting the ones that have run out and then the oldest.
+fn Tickets.keep(mut t: Tickets, move ticket: Ticket, now_ns: u64) {
+    let live: Vec<Ticket> = []
+    for i in 0..t.list.len() {
+        if t.list[i].expires_ns > now_ns { live.push(copy_ticket(t.list[i])) }
+    }
+    let kept: Vec<Ticket> = []
+    let from = if live.len() >= MAX_CODES { live.len() - MAX_CODES + 1 } else { 0 }
+    for i in from..live.len() { kept.push(copy_ticket(live[i])) }
+    kept.push(move ticket)
+    t.list = kept
+}
+
+/// Takes the ticket out, if it is one that has not run out.
+fn Tickets.take(mut t: Tickets, fingerprint: str, now_ns: u64) -> Option<Ticket> {
+    let found: Option<Ticket> = .None
+    let rest: Vec<Ticket> = []
+    for i in 0..t.list.len() {
+        if t.list[i].fingerprint == fingerprint {
+            if t.list[i].expires_ns > now_ns { found = .Some(copy_ticket(t.list[i])) }
+        } else {
+            rest.push(copy_ticket(t.list[i]))
+        }
+    }
+    t.list = rest
+    found
+}
 
 /// The public address.
 pub struct Apps {
@@ -94,8 +149,8 @@ fn is_oauth_path(path: str) -> bool {
 /// it in `ARIVU_HOST`: signing an app in, and nothing of the memories.
 fn is_public_path(path: str) -> bool {
     if is_oauth_path(path) { return true }
-    match path {
-        "/api/oauth/ask" | "/api/login/connect" | "/connect.js" | "/ui.js" | "/style.css" | "/pages.css" | "/font.woff2" | "/icons.svg" => true
+    match unversioned(path) {
+        "/api/oauth/ask" | "/api/login/connect" | "/api/login/continue" | "/connect.js" | "/guide.js" | "/guides.js" | "/ui.js" | "/style.css" | "/pages.css" | "/font.woff2" | "/icons.svg" => true
         _ => false
     }
 }
@@ -152,6 +207,9 @@ struct AskFailure { error: ProblemBody, back: Option<str> }
 
 @derive(std.Json)
 struct Redirect { redirect: str }
+
+@derive(std.Json)
+struct Allowed { ticket: str, seconds: u64 }
 
 fn oauth_error(status: u16, code: str, message: str) -> http.Response {
     json_text(status, std.json.encode(OauthProblem { error: code.clone(), error_description: message.clone() }))
@@ -450,7 +508,8 @@ fn Web.ask(mut w: Web, mut store: core.Store, req: http.Request) -> http.Respons
     }
 }
 
-/// `POST /api/login/connect`: the owner's answer. Under `/api/login` so that the
+/// `POST /api/login/connect`: the owner's answer. "Allow" gives a ticket for
+/// `POST /api/login/continue`, not yet a code. Under `/api/login` so that the
 /// known browser cookie comes with it.
 fn Web.connect(mut w: Web, mut store: core.Store, req: http.Request) -> http.Response
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
@@ -488,10 +547,49 @@ fn Web.connect(mut w: Web, mut store: core.Store, req: http.Request) -> http.Res
     if !room {
         return refuse(409, "too_many_apps", "${core.MAX_SAME_NAME} apps of this name are already connected. Turn off the ones you do not use under Connected AIs, then try again.")
     }
-    let code = random_text(32)?
-    let now = std.sys.Clock.now()
+    let ticket = random_text(32)?
     let cookie = w.browser_cookie(mut store, req, browser)?
+    let now = std.sys.Clock.now()
+    w.tickets.keep(Ticket {
+        fingerprint: auth.fingerprint(ticket),
+        request: auth.fingerprint(query),
+        write: access == "write",
+        expires_ns: now + TICKET_NS,
+        approved,
+    }, now)
+    json(Allowed { ticket, seconds: TICKET_NS / 1000000000 }).with_added_header("Set-Cookie", cookie)
+}
+
+fn ticket_gone() -> http.Response {
+    refuse(400, "expired", "This took too long or was used already. Type your password again.")
+}
+
+/// `POST /api/login/continue`: makes the code for the request the ticket was
+/// given for, or with `cancel` tells the app the owner said no. One try.
+fn Web.proceed(mut w: Web, mut store: core.Store, req: http.Request) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { core.Error, Bad, std.os.Errno }
+{
+    let doc = object_of(req, ["request", "ticket", "cancel"])?
+    let query = need_text(doc, "request")?
+    let now = std.sys.Clock.now()
+    let .Some(ticket) = w.tickets.take(auth.fingerprint(need_text(doc, "ticket")?), now) else { return ticket_gone() }
+    if ticket.request != auth.fingerprint(query) { return ticket_gone() }
+    // The password may have been changed since.
+    if !((store.password_record()? ?? "") == ticket.approved) { return ticket_gone() }
+    let key = signing_key(mut store)?
+    let .Some(apps) = w.apps else { return nothing_here() }
+    let checked = try check_request(apps, key, query)
+    let asked = match move checked {
+        .Ok(found) => found
+        .Err(u) => return ask_failed(u)
+    }
     let .Some(current) = w.apps else { return nothing_here() }
+    if doc.root().get("cancel") is .Some(_) {
+        if !need_flag(doc, "cancel")? { fail bad("\"cancel\" can only be true.") }
+        return json(Redirect { redirect: answer_url(current, asked.redirect, "error", "access_denied", asked.state) })
+    }
+    let code = random_text(32)?
     let redirect = answer_url(current, asked.redirect, "code", code, asked.state)
     w.codes.keep(Code {
         fingerprint: auth.fingerprint(code),
@@ -499,13 +597,14 @@ fn Web.connect(mut w: Web, mut store: core.Store, req: http.Request) -> http.Res
         redirect: asked.redirect.clone(),
         challenge: asked.challenge.clone(),
         name: asked.name.clone(),
-        write: access == "write",
+        write: ticket.write,
         expires_ns: now + CODE_NS,
         connection: .None,
-        approved,
+        approved: ticket.approved.clone(),
     }, now)
+    let access = if ticket.write { "write" } else { "read" }
     std.sys.Stdio.eprintln("event=app_allowed access=$access")
-    json(Redirect { redirect }).with_added_header("Set-Cookie", cookie)
+    json(Redirect { redirect })
 }
 
 // ---- Codes and tokens ----

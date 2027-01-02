@@ -1,9 +1,16 @@
 // The permission page: an app (Claude, ChatGPT) asks to use Arivu. Everything the
 // app sent is untrusted, so it is only ever shown as text. See docs/WEB.md.
-import { h } from '/ui.js';
+import { h } from './ui.js';
+import { guideTabs, guideFor } from './guide.js';
 
 const main = document.getElementById('main');
 const request = location.search.slice(1);
+
+// An answer without an address means this page is older than the server.
+function leave(url) {
+  if (typeof url === 'string' && url) location.assign(url);
+  else location.reload();
+}
 
 async function send(path, body) {
   let response;
@@ -27,10 +34,10 @@ async function send(path, body) {
 }
 
 function failed(error) {
-  main.replaceChildren(h('div', { class: 'notice' },
+  main.replaceChildren(h('div', { class: 'page' }, h('div', { class: 'notice' },
     h('h1', { tabindex: '-1' }, 'This app cannot be connected'),
     h('p', {}, error.message),
-    error.back && h('div', { class: 'acts' }, h('button', { class: 'btn', onclick: () => location.assign(error.back) }, 'Go back to the app'))));
+    error.back && h('div', { class: 'acts' }, h('button', { class: 'btn', onclick: () => location.assign(error.back) }, 'Go back to the app')))));
   main.querySelector('h1').focus();
 }
 
@@ -38,11 +45,49 @@ function choice(value, label, checked) {
   return h('label', { class: 'opt' }, h('input', { type: 'radio', name: 'access', value, checked }), h('span', {}, label));
 }
 
-function form(app) {
+// Allowed, but nothing is given to the app yet: first the owner reads how to set
+// it up. The code is made when Continue is pressed.
+function guide(app, ticket) {
+  const go = h('button', { class: 'btn p', type: 'button' }, `Continue to ${app.app}`);
+  const cancel = h('button', { class: 'btn', type: 'button' }, 'Cancel');
+  const said = h('p', { class: 'err', role: 'alert' });
+
+  async function answer(extra) {
+    go.disabled = cancel.disabled = true;
+    said.textContent = '';
+    try {
+      const done = await send('/login/continue', { request, ticket, ...extra });
+      leave(done.redirect);
+    } catch (error) {
+      if (error.code === 'bad_app') return failed(error);
+      if (error.code === 'expired') {
+        // Cancelling needs no ticket.
+        if (extra.cancel) return send('/login/connect', { request, deny: true }).then(d => leave(d.redirect), failed);
+        return form(app, error.message);
+      }
+      go.disabled = cancel.disabled = false;
+      said.textContent = error.message;
+    }
+  }
+  go.addEventListener('click', () => answer({}));
+  cancel.addEventListener('click', () => answer({ cancel: true }));
+
+  const url = `${location.origin}/mcp`;
+  main.replaceChildren(h('div', { class: 'page' }, h('div', { class: 'in' },
+    h('h1', { tabindex: '-1' }, 'Before you go back'),
+    h('p', { class: 'd' }, 'Give your app the instruction prompt, so that it reads and saves memories by itself. Copy it now, then press Continue. ',
+      'The app gets access only when you press Continue. This page waits for 10 minutes.'),
+    guideTabs({ selected: guideFor(app.host), level: 2, values: () => ({ url, key: 'YOUR_KEY' }) }),
+    h('div', { class: 'go-bar' }, said, h('div', { class: 'acts' }, cancel, go)))));
+  document.title = 'Set up your app - Arivu';
+  main.querySelector('h1').focus();
+}
+
+function form(app, message = '') {
   const password = h('input', { type: 'password', id: 'password', autocomplete: 'current-password', required: true, 'aria-describedby': 'said' });
   const allow = h('button', { class: 'btn p', type: 'submit' }, 'Allow');
   const deny = h('button', { class: 'btn', type: 'button' }, 'Do not allow');
-  const said = h('p', { class: 'err', id: 'said', role: 'alert' });
+  const said = h('p', { class: 'err', id: 'said', role: 'alert' }, message);
   const access = h('fieldset', { class: 'choice' },
     h('legend', {}, 'What may it do?'),
     app.may_write ? choice('write', 'Read and change your memories', false) : null,
@@ -58,7 +103,8 @@ function form(app) {
     said.textContent = '';
     try {
       const done = await send('/login/connect', { request, ...body });
-      location.assign(done.redirect);
+      if (done.ticket) return guide(app, done.ticket);
+      leave(done.redirect);
     } catch (error) {
       busy(false);
       if (error.code === 'bad_app') return failed(error);
@@ -79,7 +125,8 @@ function form(app) {
   if (app.local) warning = 'This app is a program on the device you are using now. Any program there can ask under any name.';
   else if (!app.known) warning = 'Arivu does not know this address. An app can call itself any name.';
 
-  main.replaceChildren(h('form', { class: 'notice', onsubmit: submit, novalidate: true },
+  document.title = 'Connect an app - Arivu';
+  main.replaceChildren(h('div', { class: 'page' }, h('form', { class: 'notice', onsubmit: submit, novalidate: true },
     h('h1', { tabindex: '-1' }, 'Let an app use your memories?'),
     h('p', {}, 'An app that calls itself ', h('b', {}, app.app), ' is asking. After you answer, your browser goes to ', h('b', {}, app.host), '.'),
     warning && h('p', { class: 'err' }, warning),
@@ -88,7 +135,7 @@ function form(app) {
     access,
     h('label', { class: 'field', for: 'password' }, 'Your Arivu password', password),
     said,
-    h('div', { class: 'acts' }, deny, allow)));
+    h('div', { class: 'acts' }, deny, allow))));
   main.querySelector('h1').focus();
 }
 

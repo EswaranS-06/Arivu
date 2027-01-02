@@ -118,12 +118,26 @@ def authorize_query(client, challenge, redirect=CLAUDE, **extra):
     return urlencode({k: v for k, v in q.items() if v is not None})
 
 
+def allow(query, access="write"):
+    """The password step: a ticket for Continue, and no code yet."""
+    r = page_post("/api/login/connect", {"request": query, "password": PASSWORD, "access": access})
+    assert r.status == 200, (r.status, r.body)
+    assert set(r.json()) == {"ticket", "seconds"} and r.json()["seconds"] == 600, r.body
+    secrets_seen.append(r.json()["ticket"])
+    return r
+
+
+def proceed(query, ticket, **extra):
+    return page_post("/api/login/continue", dict(extra, request=query, ticket=ticket))
+
+
 def approve(client, access="write", redirect=CLAUDE, **extra):
     verifier, challenge = pkce()
     query = authorize_query(client, challenge, redirect, **extra)
-    r = page_post("/api/login/connect", {"request": query, "password": PASSWORD, "access": access})
-    assert r.status == 200, (r.status, r.body)
-    back = r.json()["redirect"]
+    r = allow(query, access)
+    done = proceed(query, r.json()["ticket"])
+    assert done.status == 200, (done.status, done.body)
+    back = done.json()["redirect"]
     assert back.startswith(redirect + "?"), back
     got = parse_qs(urlsplit(back).query)
     assert got["state"] == ["st /&=1"] and got["iss"] == [PUBLIC], got
@@ -205,10 +219,10 @@ def check_bad_setting():
 
 
 def check_public_surface():
-    for path in ["/", "/index.html", "/app.js", "/api/session", "/api/memories", "/api/connections"]:
+    for path in ["/", "/index.html", "/app.js", "/start-here.md", "/api/session", "/api/memories", "/api/connections"]:
         assert call("GET", path).status == 404, path
     assert page_post("/api/login", {"password": PASSWORD}).status == 404
-    for path in ["/connect.js", "/ui.js", "/style.css", "/pages.css"]:
+    for path in ["/connect.js", "/guide.js", "/guides.js", "/ui.js", "/style.css", "/pages.css"]:
         assert call("GET", path).status == 200, path
     page = call("GET", "/oauth/authorize?client_id=x")
     assert page.status == 200 and b"connect.js" in page.body
@@ -298,6 +312,51 @@ def check_permission_page(client):
     assert sql("SELECT count(*) FROM oauth") == [(0,)]
 
 
+def expired(r):
+    assert r.status == 400 and r.json()["error"]["code"] == "expired", (r.status, r.body)
+
+
+def check_tickets(client):
+    _, challenge = pkce()
+    query = authorize_query(client, challenge)
+    other = authorize_query(client, challenge, scope="memory:read")
+    ticket = allow(query).json()["ticket"]
+    # Arivu's own page only.
+    body = {"request": query, "ticket": ticket}
+    assert post_json("/api/login/continue", body).status == 403
+    assert page_post("/api/login/continue", body, {"Origin": "https://evil.example"}).status == 403
+    assert page_post("/api/login/continue", dict(body, access="write")).status == 400
+    assert proceed(query, ticket).status == 200
+    expired(proceed(query, ticket))  # once only
+    expired(proceed(query, "A" * 43))  # made up
+    expired(proceed(query, ""))
+    # Bound to the request it was given for, and one try.
+    ticket = allow(query, "read").json()["ticket"]
+    expired(proceed(other, ticket))
+    expired(proceed(query, ticket))
+    ticket = allow(query).json()["ticket"]
+    expired(proceed(query + "&x=1", ticket))
+    # Cancel on the guide page tells the app no, and uses the ticket up.
+    ticket = allow(query).json()["ticket"]
+    r = proceed(query, ticket, cancel=True)
+    back = parse_qs(urlsplit(r.json()["redirect"]).query)
+    assert r.status == 200 and back["error"] == ["access_denied"] and "code" not in back, r.body
+    expired(proceed(query, ticket))
+    # A password changed in between ends it.
+    ticket = allow(query).json()["ticket"]
+    (record,), = sql("SELECT value FROM setting WHERE name = 'password'")
+    sql("UPDATE setting SET value = 'changed' WHERE name = 'password'")
+    expired(proceed(query, ticket))
+    sql("UPDATE setting SET value = '%s' WHERE name = 'password'" % record)
+    # The 20 newest wait; older ones are forgotten.
+    first_ticket = allow(query).json()["ticket"]
+    for _ in range(20):
+        last_ticket = allow(query).json()["ticket"]
+    expired(proceed(query, first_ticket))
+    assert proceed(query, last_ticket).status == 200
+    assert sql("SELECT count(*) FROM oauth") == [(0,)]
+
+
 def check_codes(client):
     other = register([CHATGPT], "ChatGPT")["client_id"]
     refused(form({"grant_type": "client_credentials", "client_id": client}), "unsupported_grant_type")
@@ -332,16 +391,17 @@ def check_use(client, key):
     assert all(t["annotations"]["readOnlyHint"] == (t["name"] in ("memory_search", "memory_read", "search", "fetch")) for t in listed)
     assert not tool(a, "memory_create", {"title": "Kettle", "text": "Boils water."}).get("isError")
     found = tool(a, "search", {"query": "boils"})
-    assert found["structuredContent"]["results"] == [{"id": "1", "title": "Kettle", "url": PUBLIC + "/#/memory/1"}]
+    # Number 1 is the "Start here" memory.
+    assert found["structuredContent"]["results"] == [{"id": "2", "title": "Kettle", "url": PUBLIC + "/#/memory/2"}]
     assert json.loads(found["content"][0]["text"]) == found["structuredContent"]
-    got = tool(a, "fetch", {"id": "1"})["structuredContent"]
-    assert got["text"] == "Boils water." and got["url"] == PUBLIC + "/#/memory/1"
+    got = tool(a, "fetch", {"id": "2"})["structuredContent"]
+    assert got["text"] == "Boils water." and got["url"] == PUBLIC + "/#/memory/2"
 
     exchange, _ = approve(register([CHATGPT], "ChatGPT")["client_id"], "read", CHATGPT)
     reader = tokens(exchange)
     assert reader["scope"] == "memory:read"
     assert "memory_create" not in names(reader["access_token"]) and "search" in names(reader["access_token"])
-    r = tool(reader["access_token"], "memory_remove", {"id": 1, "version": 1})
+    r = tool(reader["access_token"], "memory_remove", {"id": 2, "version": 1})
     assert r["isError"] and "read only" in r["content"][0]["text"]
 
     # A token in the address, or a made-up one, is refused.
@@ -485,6 +545,7 @@ try:
     check_registration(); print_("registration")
     client = register()["client_id"]
     check_permission_page(client); print_("permission_page")
+    check_tickets(client); print_("tickets")
     check_codes(client); print_("codes")
     full, reader, apps = check_use(client, key); print_("use")
     stop(); start()

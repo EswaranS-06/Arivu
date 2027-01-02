@@ -1,0 +1,6 @@
+# Nothing goes to Docker but what is listed: never state/, data/, .env or backups.
+*
+!build/arivu
+!build/model/arivu-embed-v1.bin
+!web/site
+**/__pycache__

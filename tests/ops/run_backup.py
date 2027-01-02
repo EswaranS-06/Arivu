@@ -133,7 +133,7 @@ try:
     assert os.stat(folder).st_mode & 0o077 == 0 and os.stat(final).st_mode & 0o077 == 0, "backup is not private"
     with open(final, "rb") as f:
         assert AI_KEY.encode() not in f.read(), "the API key is in the backup"
-    total = 250 + len(saved)
+    total = 1 + 250 + len(saved)  # 1: the "Start here" memory
     assert count(final) == total
     stop()
 

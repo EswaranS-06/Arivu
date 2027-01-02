@@ -1,6 +1,6 @@
 // One memory: reading it, its history, and the screens to write or change it.
-import { get, post, put } from '/api.js';
-import { h, icon, time, toast, copyText, notice, changed, moreButton, bringBack } from '/ui.js';
+import { get, post, put } from '../api.js';
+import { h, icon, time, toast, copyText, notice, changed, moreButton, bringBack } from '../ui.js';
 
 const home = () => { location.hash = '#/'; };
 
@@ -115,7 +115,7 @@ export async function show(root, params) {
   });
 
   async function read(memory) {
-    const { render } = await import('/markdown.js');
+    const { render } = await import('../markdown.js');
     // A memory that names itself is not a link worth listing.
     const out = memory.links.out.filter(l => l.id !== memory.id);
     const incoming = memory.links.incoming.filter(l => l.id !== memory.id);
@@ -221,7 +221,7 @@ export async function show(root, params) {
 
     if (nearby) {
       try {
-        const { miniMap } = await import('/minimap.js');
+        const { miniMap } = await import('../minimap.js');
         const stop = await miniMap(nearby.lastChild, memory);
         if (typeof stop === 'function') cleanups.push(stop);
       } catch (error) {
@@ -243,7 +243,7 @@ const KINDS = { create: 'Created', update: 'Changed', alter: 'Edited', append: '
 // A new memory (memory is null) or a change to one. The editor keeps the draft,
 // puts the cursor in place and asks before Cancel throws text away.
 async function write(root, memory, title = '') {
-  const { editor } = await import('/editor.js');
+  const { editor } = await import('../editor.js');
   const box = editor({
     id: memory?.id ?? null,
     version: memory?.version ?? null,

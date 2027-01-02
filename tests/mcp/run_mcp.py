@@ -170,7 +170,7 @@ INIT = {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"nam
 def test_protocol(a, full, small):
     for version in ["2025-06-18", "2025-11-25"]:
         reply = a.rpc(full, "initialize", dict(INIT, protocolVersion=version))["result"]
-        check(reply["protocolVersion"] == version and "Search it" in reply["instructions"], "initialize")
+        check(reply["protocolVersion"] == version and "Start here" in reply["instructions"], "initialize")
     status, _, _ = a.post(full, b'{"jsonrpc":"2.0","method":"notifications/initialized"}',
                           {"Mcp-Session-Id": "s1"})
     check(status == 202, "notifications/initialized")

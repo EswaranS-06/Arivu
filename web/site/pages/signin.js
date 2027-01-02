@@ -1,6 +1,6 @@
 // Sign in with the password.
-import { get, post } from '/api.js';
-import { h, copyText } from '/ui.js';
+import { get, post } from '../api.js';
+import { h, copyText } from '../ui.js';
 
 export async function show(root, { passwordSet, done }) {
   let timer;

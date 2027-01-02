@@ -1,6 +1,6 @@
 // The Ctrl K window: one field that finds memories by words and runs commands.
-import { get, query } from '/api.js';
-import { h, icon } from '/ui.js';
+import { get, query } from './api.js';
+import { h, icon } from './ui.js';
 
 const go = hash => () => { location.hash = hash; };
 const COMMANDS = [

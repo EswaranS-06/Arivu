@@ -45,7 +45,10 @@ struct Hub {
 
 fn mcp_server(permission: core.Permission, apps: bool = false) -> mcp.http.Server fails { mcp.Error, mcp.http.Error } {
     let session = mcp.Session.Config.new("arivu", VERSION.clone())
-    session.instructions = .Some(mcp_tools.INSTRUCTIONS.clone())
+    session.instructions = .Some(match permission {
+        .Change => mcp_tools.INSTRUCTIONS.clone()
+        .ReadOnly => mcp_tools.READ_ONLY_INSTRUCTIONS.clone()
+    })
     let config = mcp.http.Server.Config {
         session,
         // Requests with an `Origin` are refused before they get here, and the

@@ -75,7 +75,7 @@ rm blood-0.0.30-linux-x86_64.tar.gz
 
 ```bash
 cd ~
-git clone --branch arivu-new https://github.com/EswaranS-06/Arivu.git arivu
+git clone https://github.com/EswaranS-06/Arivu.git arivu
 cd arivu
 ```
 

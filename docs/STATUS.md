@@ -2,12 +2,14 @@
 
 Last updated: 2 January 2027
 
-**Now:** stages 0 to 6 are built on branch `arivu-api` and `./check.sh` passes. The server runs as the user service `arivu` with a nightly backup. Not tried: a real AI provider key, real ChatGPT or Claude web, a Cloudflare Tunnel, a reboot.
+**AIs that use the memory by themselves (`docs/GUIDES.md`) and Docker (2 January 2027):** built; `./check.sh` passes. The "Start here" memory is made once at start; setup guides are on Connected AIs and on the permission page before Continue; `tools/docker-build.sh` makes a 32 MB image. Not tried: real web chatbots, arm64, `docker compose up` itself. Any AI that may change memories can also change "Start here", which the others follow.
+
+**Now:** stages 0 to 6 are built (now on `main`) and `./check.sh` passes. The server runs as the user service `arivu` with a nightly backup. Not tried: a real AI provider key, real ChatGPT or Claude web, a Cloudflare Tunnel, a reboot.
 **Next (owner):** add the Gemini key under Settings and press Test; try the website on a phone; choose a public address and follow `docs/TUNNEL.md` if web chatbots are wanted.
 
 **Address:** port 9010. The owner asked for 9000, but another app on the server uses it. Test over the private Tailscale network first. Cloudflare Tunnel comes later, in stage 5.
 
-**Guides for users:** `README.md`, and `docs/INSTALL.md`, `CONNECT.md`, `USING.md`, `BACKUP.md`, `TROUBLESHOOTING.md`, `DEVELOPING.md`. Their commands were followed from an empty Debian 13 machine on 1 January 2027. Update them when a command, message or stage changes, and change the branch name in the README when `arivu-new` becomes `main`.
+**Guides for users:** `README.md`, and `docs/INSTALL.md`, `CONNECT.md`, `USING.md`, `BACKUP.md`, `TROUBLESHOOTING.md`, `DEVELOPING.md`. Their commands were followed from an empty Debian 13 machine on 1 January 2027. Update them when a command, message or stage changes.
 
 ## Stages
 

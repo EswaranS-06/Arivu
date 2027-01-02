@@ -115,3 +115,30 @@ textarea.big { min-height: 320px; font-size: 14px; line-height: 1.6; }
   .provider-form .hint a, .saved-chat a, .kept a { display: inline-flex; align-items: center; min-height: 44px; }
   #organize-about a { padding: 14px 0; }
 }
+
+/* The setup guide, on Connected AIs and on the permission page */
+.guide .tabs { flex-wrap: wrap; overflow: visible; }
+.guide [role=tabpanel] { outline-offset: 4px; }
+.guide h2, .guide h3 { font-size: 15px; font-weight: 600; margin: 28px 0 10px; }
+.guide .address { margin: 0 0 6px; font-size: 13px; font-weight: 500; }
+.guide .address + .code { margin-bottom: 16px; }
+.guide .address + .code + .hint { margin: -6px 0 16px; }
+.guide .steps li { overflow-wrap: anywhere; }
+.guide .steps li > span { display: block; margin-top: 6px; }
+.guide .notes { margin: 0; padding-left: 20px; color: var(--soft); overflow-wrap: anywhere; }
+.guide .notes li { margin: 0 0 8px; }
+.guide .notes .code { margin-top: 8px; color: var(--ink); }
+.guide a { color: var(--link); }
+.guide .prompt .preview { max-height: 280px; }
+.prompt-end { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; margin-top: 10px; }
+.prompt-end .hint { margin: 0; }
+.go-bar { position: sticky; bottom: 0; margin-top: 32px; padding: 12px 0 max(12px, env(safe-area-inset-bottom)); background: var(--page); border-top: 1px solid var(--line); }
+.go-bar .acts { margin: 0; }
+.go-bar .btn { white-space: normal; overflow-wrap: anywhere; }
+/* The permission page scrolls here, and has no bottom bar under the message. */
+body.out .page > .in { margin-bottom: 0; }
+@media (max-width: 720px) {
+  .guide a { display: inline-block; padding: 12px 0; }
+  .prompt-end .btn { flex: 1; }
+  .go-bar .btn { flex: 1; }
+}
