@@ -22,7 +22,8 @@ pub fn Store.password_record(mut s: Store) -> Option<str>
     stored_password(mut s.db)?
 }
 
-/// Saves a new password record and ends every session.
+/// Saves a new password record, ends every session and turns off every app that
+/// signed in with the old password.
 pub fn Store.password_set(mut s: Store, record: str)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
     fails { Error }
@@ -31,6 +32,7 @@ pub fn Store.password_set(mut s: Store, record: str)
     in_transaction(mut s.db, "BEGIN IMMEDIATE") { mut db =>
         let _ = exec(mut db, "INSERT OR REPLACE INTO setting (name, value) VALUES (?, ?)", [txt(PASSWORD_SETTING), txt(record)])?
         let _ = exec(mut db, "DELETE FROM session", [])?
+        turn_off_apps(mut db, std.sys.Clock.wall().ns)?
     }?
 }
 

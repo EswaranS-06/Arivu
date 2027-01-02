@@ -30,8 +30,8 @@ Arivu is young. This is what you can expect today:
 | Search by words | Works |
 | Search by meaning, and suggested links | Works, once you [make the model file](docs/INSTALL.md#search-by-meaning) |
 | [Website](docs/WEBSITE.md) to read, edit and map your notes | Works, on your own computer or private network |
-| ChatGPT and other web chatbots | Not built yet |
-| Starting by itself after a reboot, automatic backups | Not built yet. [Make backups by hand](docs/BACKUP.md) |
+| ChatGPT, Claude on the web and other web chatbots | Built: sign in with your password, no key. Needs [a public address](docs/TUNNEL.md). Not yet tried with the real apps |
+| Starting by itself after a reboot, nightly backups | Works on Linux with systemd: [one command](docs/INSTALL.md#keep-it-running) |
 
 ## Before you start
 
@@ -170,6 +170,7 @@ Arivu needs no settings. You can change these things by putting them in front of
 |---|---|---|
 | `ARIVU_BIND` | The address and port Arivu listens on | `127.0.0.1:9010` (this computer only) |
 | `ARIVU_STATE` | The folder that holds your memories | `state`, inside the Arivu folder |
+| `ARIVU_PUBLIC_URL` | The public `https` address, which lets [web chatbots sign in](docs/TUNNEL.md) | unset (off) |
 | `ARIVU_MODEL` | The [model file](docs/INSTALL.md#search-by-meaning) for search by meaning | `model/arivu-embed-v1.bin` in that folder |
 
 For example, to use port 9020:
@@ -184,10 +185,10 @@ To reach Arivu from your other computers, see [Use it from other computers](docs
 
 ## Stay safe
 
-- **Do not open Arivu to the internet.** It uses plain `http`, which is not encrypted. Use it on one computer, or over a private network such as Tailscale.
+- **Never open Arivu's port to the internet.** It uses plain `http`, which is not encrypted. Use it on one computer or a private network such as Tailscale. For web chatbots, use [a tunnel with `https`](docs/TUNNEL.md), which makes only the sign-in and `/mcp` public.
 - **Use one key per AI app**, so that you can turn off just one.
 - **Do not save passwords in Arivu.** Every AI you connect can read every memory, and the file on your disk is not encrypted.
-- **Make backups.** Arivu does not make them yet. [It takes one minute](docs/BACKUP.md).
+- **Make backups.** `tools/install-service.sh` makes one every night. They stay on the same disk, so [copy one elsewhere](docs/BACKUP.md) now and then.
 
 ## All guides
 
@@ -195,6 +196,7 @@ To reach Arivu from your other computers, see [Use it from other computers](docs
 |---|---|
 | Install on another system, keep it running, update, or uninstall | [Installing in detail](docs/INSTALL.md) |
 | Connect an AI app | [Connecting AI apps](docs/CONNECT.md) |
+| Connect ChatGPT or Claude on the web | [A public address](docs/TUNNEL.md) |
 | Learn what to say to my AI, and how links, merge and undo work | [Using Arivu](docs/USING.md) |
 | Read and edit my memories in the browser | [The website](docs/WEBSITE.md) |
 | Back up, restore, or move to another computer | [Backup and restore](docs/BACKUP.md) |

@@ -79,30 +79,36 @@ The model knows English. Text in other scripts, such as Tamil, is found by its w
 
 ## Keep it running
 
-`./run.sh` stops when you close its window. To start it in the background instead:
+`./run.sh` stops when you close its window. To have Arivu start by itself, also after a reboot, and back itself up every night:
 
 ```bash
 cd ~/arivu
-mkdir -p -m 700 state
-nohup ./run.sh >> state/server.log 2>&1 &
+tools/install-service.sh
 ```
 
-See if it is running, and read its last messages:
+Stop a running `./run.sh` first: only one program can use the port. To listen on another address, such as your [Tailscale](#use-it-from-other-computers) one:
 
 ```bash
-curl http://127.0.0.1:9010/healthz
-tail state/server.log
+tools/install-service.sh --bind "$(tailscale ip -4):9010"
 ```
 
-Stop it:
+If that address is not there yet after a reboot, Arivu tries again every 5 seconds until it is.
+
+The settings are in `~/.config/arivu/arivu.env`, outside the Arivu folder, one on each line: `ARIVU_BIND`, and any other from the [README](../README.md#settings), plus `ARIVU_BACKUP_DIR`. Settings typed in front of `./run.sh` are not copied there. After changing the file, restart:
 
 ```bash
-pkill -f '^build/arivu$'
+systemctl --user restart arivu
 ```
 
-Arivu finishes what it is doing and stops cleanly.
+| To | Run |
+|---|---|
+| See if it runs | `systemctl --user status arivu` |
+| Read its last messages | `journalctl --user -u arivu -n 30` |
+| Stop it until the next start of the computer | `systemctl --user stop arivu` |
+| See when the next backup is | `systemctl --user list-timers` |
+| Remove it all again | `tools/uninstall-service.sh` |
 
-It does **not** start by itself after a reboot yet. Run the `nohup` line again after the computer starts.
+To start without anyone signing in, your user needs "linger". The install command says so if it is off: `sudo loginctl enable-linger "$USER"`.
 
 ## Use it from other computers
 
@@ -148,13 +154,15 @@ ARIVU_STATE="$HOME/my-memories" ./run.sh key list
    ./run.sh
    ```
 
+   If you installed the service, do not stop it. After `git pull`, run `tools/install-service.sh`: it builds the new program and restarts.
+
 Arivu changes the memory file to the new form by itself if needed. An older Arivu cannot open it after that, so keep the backup.
 
 If the new version needs another Blood version, the README names it. Repeat step 1 of the README.
 
 ## Uninstall
 
-1. Stop Arivu, and remove it from your AI apps. For Claude Code: `claude mcp remove --scope user arivu`.
+1. Stop Arivu (if you installed the service: `tools/uninstall-service.sh`), and remove it from your AI apps. For Claude Code: `claude mcp remove --scope user arivu`.
 2. If you want to keep your memories, copy the `state` folder somewhere safe first. **The next command deletes it.**
 
    ```bash

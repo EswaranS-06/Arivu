@@ -12,6 +12,7 @@ const ROUTE_MCP_DELETE: u32 = 4
 /// A `/api` request with a body. The site files and reads need no route.
 const ROUTE_API_POST: u32 = 5
 const ROUTE_API_PUT: u32 = 6
+const ROUTE_OAUTH_POST: u32 = 7
 /// A 1 MB text with every byte escaped as `\u00XX` is 6 MB.
 const MAX_BODY: u64 = 8388608
 const CALLS_PER_MINUTE: u64 = 300
@@ -35,11 +36,14 @@ struct Hub {
     /// One MCP server per permission, because each lists different tools.
     change: mcp.http.Server,
     read_only: mcp.http.Server,
+    /// The same for apps that signed in, which also get `search` and `fetch`.
+    app_change: mcp.http.Server,
+    app_read_only: mcp.http.Server,
     limits: Map<i64, ratelimit.Limiter>,
     web: web.Web,
 }
 
-fn mcp_server(permission: core.Permission) -> mcp.http.Server fails { mcp.Error, mcp.http.Error } {
+fn mcp_server(permission: core.Permission, apps: bool = false) -> mcp.http.Server fails { mcp.Error, mcp.http.Error } {
     let session = mcp.Session.Config.new("arivu", VERSION.clone())
     session.instructions = .Some(mcp_tools.INSTRUCTIONS.clone())
     let config = mcp.http.Server.Config {
@@ -50,13 +54,13 @@ fn mcp_server(permission: core.Permission) -> mcp.http.Server fails { mcp.Error,
         require_standard_headers: .IfPresent,
         max_message_bytes: MAX_BODY,
     }
-    mcp.http.Server.new(move config, mcp_tools.catalog(permission)?)?
+    mcp.http.Server.new(move config, mcp_tools.catalog(permission, apps)?)?
 }
 
-fn new_hub(move store: core.Store, move change: mcp.http.Server, move read_only: mcp.http.Server, move site: web.Web)
+fn new_hub(move store: core.Store, move change: mcp.http.Server, move read_only: mcp.http.Server, move app_change: mcp.http.Server, move app_read_only: mcp.http.Server, move site: web.Web)
     -> Hub
 {
-    Hub { store, change, read_only, limits: Map.new(), web: site }
+    Hub { store, change, read_only, app_change, app_read_only, limits: Map.new(), web: site }
 }
 
 fn problem(status: u16, message: str) -> http.Response {
@@ -64,8 +68,9 @@ fn problem(status: u16, message: str) -> http.Response {
 }
 
 /// The same for a missing, wrong and turned-off key, so a caller learns nothing.
-fn unauthorised() -> http.Response {
-    problem(401, "A valid key is needed: Authorization: Bearer KEY.").with_added_header("WWW-Authenticate", "Bearer")
+/// `challenge` says where an app can sign in, if apps can.
+fn unauthorised(challenge: str) -> http.Response {
+    problem(401, "A valid key is needed: Authorization: Bearer KEY.").with_added_header("WWW-Authenticate", challenge)
 }
 
 fn unavailable(code: str) -> http.Response needs { std.sys.Stdio } {
@@ -78,8 +83,10 @@ fn authenticate(mut hub: Hub, header: Option<str>) -> Option<core.Connection>
     fails { core.Error }
 {
     let .Some(value) = header else { return .None }
-    let .Some(key) = auth.bearer_key(value) else { return .None }
-    hub.store.connection_for(auth.fingerprint(key))?
+    if auth.bearer_key(value) is .Some(key) { return hub.store.connection_for(auth.fingerprint(key))? }
+    let .Some(resource) = hub.web.resource() else { return .None }
+    let .Some(token) = auth.bearer_access(value) else { return .None }
+    hub.store.app_for(auth.fingerprint(token), resource)?
 }
 
 /// Counts one call. A `.Some` answer is the number of seconds to wait.
@@ -99,12 +106,16 @@ fn over_limit(mut hub: Hub, connection: i64, now_ns: u64) -> Option<u64> {
 fn refusal_for(mut hub: Hub, req: http.Request) -> Option<http.Response>
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
 {
-    // No browser page uses this, so an `Origin` can only be a page that should not.
-    if req.header("origin").is_some() { return .Some(problem(403, "Requests from web pages are not accepted.")) }
+    // Keys are not for browser pages. The apps that sign in may name their own
+    // origin; no answer lets a page read across origins.
+    if req.header("origin") is .Some(origin) && !hub.web.allows_origin(origin) {
+        if hub.web.resource().is_some() { std.sys.Stdio.eprintln("event=origin_refused") }
+        return .Some(problem(403, "Requests from web pages are not accepted."))
+    }
     let found = try { authenticate(mut hub, req.header("authorization"))? } catch {
         e => return .Some(unavailable(e.code()))
     }
-    let .Some(connection) = found else { return .Some(unauthorised()) }
+    let .Some(connection) = found else { return .Some(unauthorised(hub.web.challenge())) }
     if over_limit(mut hub, connection.id, std.sys.Clock.now()) is .Some(wait) {
         std.sys.Stdio.eprintln("event=rate_limited connection=${connection.id}")
         let reply = problem(429, "Too many calls: the limit is $CALLS_PER_MINUTE a minute. Wait $wait seconds and try again.")
@@ -196,15 +207,28 @@ fn serve_mcp(mut hub: Hub, req: http.Request) -> http.Response
     let found = try { authenticate(mut hub, req.header("authorization"))? } catch {
         e => return unavailable(e.code())
     }
-    let .Some(connection) = found else { return unauthorised() }
+    let .Some(connection) = found else { return unauthorised(hub.web.challenge()) }
     // Only the "last used" time: a failure to save it must not fail the call.
     try { hub.store.connection_used(connection)? } catch {
         e => std.sys.Stdio.eprintln("event=last_used_not_saved connection=${connection.id} code=${e.code()}")
     }
-    let caller = mcp_tools.Caller { id: connection.id, name: connection.name.clone(), permission: connection.permission }
+    // Links to memories, for the search results an app may cite.
+    let public = match hub.web.resource() {
+        .Some(resource) => resource[0..resource.len() - 4].clone()
+        .None => ""
+    }
+    let caller = mcp_tools.Caller { id: connection.id, name: connection.name.clone(), permission: connection.permission, public }
     match connection.permission {
-        .Change => serve_in(mut hub.store, mut hub.change, caller, req)
-        .ReadOnly => serve_in(mut hub.store, mut hub.read_only, caller, req)
+        .Change => if connection.app {
+            serve_in(mut hub.store, mut hub.app_change, caller, req)
+        } else {
+            serve_in(mut hub.store, mut hub.change, caller, req)
+        }
+        .ReadOnly => if connection.app {
+            serve_in(mut hub.store, mut hub.app_read_only, caller, req)
+        } else {
+            serve_in(mut hub.store, mut hub.read_only, caller, req)
+        }
     }
 }
 
@@ -227,6 +251,7 @@ layer App.Arivu(hub: view std.sync.Shared<std.sync.Mutex<Hub>>): http.App, http.
         b.add(.Delete, "/mcp", ROUTE_MCP_DELETE)?
         b.add(.Post, "/api/*rest", ROUTE_API_POST)?
         b.add(.Put, "/api/*rest", ROUTE_API_PUT)?
+        b.add(.Post, "/oauth/*rest", ROUTE_OAUTH_POST)?
     }
 
     fn check_head(req: http.Request) -> http.HeadVerdict {

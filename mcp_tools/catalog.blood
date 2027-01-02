@@ -9,6 +9,21 @@ fn tool(name: str, description: str, schema: str, listed: bool) -> mcp.Tool fail
     if listed { made } else { made.with_visibility(.Unlisted) }
 }
 
+/// Says what a tool can do, so that an app need not ask the user before every
+/// read. Only apps that signed in get these, to keep the list short for others.
+fn hinted(move made: mcp.Tool) -> mcp.Tool {
+    let reads = match made.name {
+        "memory_search" | "memory_read" | "search" | "fetch" => true
+        _ => false
+    }
+    // Everything can be undone or brought back, but these do change what is there.
+    let destroys = match made.name {
+        "memory_alter" | "memory_update" | "memory_link" | "memory_merge" | "memory_remove" | "memory_undo" => true
+        _ => false
+    }
+    made.with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(reads), destructive_hint: .Some(destroys), open_world_hint: .Some(false) })
+}
+
 /// A read-only key does not see the changing tools. They stay known, so that a
 /// call to one is refused with a reason.
 fn tools_for(permission: core.Permission) -> Vec<mcp.Tool> fails { mcp.Error } {
@@ -100,8 +115,29 @@ fn prompts_for(permission: core.Permission) -> mcp.Prompt.Source {
     .Static { items }
 }
 
-pub fn catalog(permission: core.Permission) -> mcp.Catalog fails { mcp.Error } {
-    mcp.Catalog.new(tools: tools_for(permission)?, prompts: prompts_for(permission))?
+/// `search` and `fetch` go with the others for an app that signed in.
+fn app_tools(permission: core.Permission) -> Vec<mcp.Tool> fails { mcp.Error } {
+    let tools: Vec<mcp.Tool> = []
+    let listed = tools_for(permission)?
+    for made in listed { tools.push(hinted(made.clone())) }
+    tools.push(hinted(tool(
+        "search",
+        "Find memories. Same search as memory_search.",
+        r#"{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}"#,
+        true,
+    )?))
+    tools.push(hinted(tool(
+        "fetch",
+        "Read one memory by the id search gave.",
+        r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}"#,
+        true,
+    )?))
+    tools
+}
+
+pub fn catalog(permission: core.Permission, apps: bool = false) -> mcp.Catalog fails { mcp.Error } {
+    let tools = if apps { app_tools(permission)? } else { tools_for(permission)? }
+    mcp.Catalog.new(tools: tools, prompts: prompts_for(permission))?
 }
 
 /// The text of a prompt, or `.None` for a name that does not exist.

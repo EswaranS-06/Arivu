@@ -23,10 +23,46 @@ pub struct Web {
     /// The names of `ARIVU_HOST`, in lower case.
     priv hosts: Vec<str>,
     priv jobs: Jobs,
+    /// `ARIVU_PUBLIC_URL`: apps may sign in. `.None`: none of that exists.
+    priv apps: Option<Apps>,
+    priv codes: Codes,
 }
 
-pub fn Web.new(move site: Site, https: bool, move hosts: Vec<str> = [], move jobs: Jobs = Jobs.off()) -> Web {
-    Web { site, guards: Guards {}, https, hosts, jobs }
+pub fn Web.new(move site: Site, https: bool, move hosts: Vec<str> = [], move jobs: Jobs = Jobs.off(), move apps: Option<Apps> = .None) -> Web {
+    Web { site, guards: Guards {}, https, hosts, jobs, apps, codes: Codes {} }
+}
+
+/// What apps' tokens are made for, if apps may sign in.
+pub fn Web.resource(w: Web) -> Option<str> {
+    let .Some(apps) = w.apps else { return .None }
+    .Some(apps.resource())
+}
+
+fn Web.public_url(w: Web) -> Option<str> {
+    let .Some(apps) = w.apps else { return .None }
+    .Some(apps.origin.clone())
+}
+
+/// The `WWW-Authenticate` value of a refused `/mcp` call.
+pub fn Web.challenge(w: Web) -> str {
+    let .Some(apps) = w.apps else { return "Bearer" }
+    apps.challenge()
+}
+
+/// Whether the request came from the internet: sent to the public name, or
+/// passed on by Cloudflare, which adds this header whatever name it then uses.
+fn Web.is_public(w: Web, req: http.Request) -> bool {
+    let .Some(apps) = w.apps else { return false }
+    if req.header("cf-connecting-ip").is_some() { return true }
+    let .Some(host) = req.header("host") else { return false }
+    host_name(host) == apps.host
+}
+
+/// Whether a web page of `origin` may call `/mcp`, with its token like anyone:
+/// only Claude, ChatGPT and Arivu itself, and only if apps may sign in.
+pub fn Web.allows_origin(w: Web, origin: str) -> bool {
+    let .Some(apps) = w.apps else { return false }
+    origin == "https://claude.ai" || origin == "https://chatgpt.com" || origin == apps.origin
 }
 
 /// A name without its port or final dot, in lower case. Also for `ARIVU_HOST`.
@@ -108,13 +144,15 @@ fn same_origin(req: http.Request) -> bool {
 }
 
 /// Why an `/api` request may not go on, if it may not.
-fn refusal(mut store: core.Store, path: str, req: http.Request) -> Option<http.Response>
+fn refusal(mut store: core.Store, path: str, req: http.Request, apps: bool) -> Option<http.Response>
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
 {
     // A page on another site can send neither this header nor our `Origin`.
     if !reads(req) && ((req.header("x-arivu") ?? "") != "1" || !same_origin(req)) {
         return .Some(refuse(403, "forbidden", "This request did not come from Arivu's own page."))
     }
+    // An app being signed in: the password itself is asked for there.
+    if apps && req.method() is .Post && (path == "/api/oauth/ask" || path == "/api/login/connect") { return .None }
     // Only these two may be called without a session, each by its own method: any
     // other request is refused before its body is read.
     if (path == "/api/session" && reads(req)) || (path == "/api/login" && req.method() is .Post) { return .None }
@@ -124,17 +162,38 @@ fn refusal(mut store: core.Store, path: str, req: http.Request) -> Option<http.R
     }
 }
 
+/// Why nothing at all is done with this request, if so: a name Arivu does not
+/// answer to, or a part of the website the public name does not serve.
+fn Web.answers(w: Web, req: http.Request, path: str) -> Option<http.Response> {
+    if !w.is_public(req) {
+        if known_host(w.hosts, req) { return .None }
+        return .Some(unknown_host(path))
+    }
+    // The whole website goes on the internet only if the owner has listed the
+    // public name in `ARIVU_HOST`.
+    let .Some(apps) = w.apps else { return .Some(unknown_host(path)) }
+    if w.hosts.contains(apps.host) && known_host(w.hosts, req) { return .None }
+    if is_public_path(path) { return .None }
+    .Some(missing_file())
+}
+
 /// The answer, if the head is enough to give it. `.None` means: read the body,
 /// then call `handle`.
 pub fn Web.head(mut w: Web, mut store: core.Store, req: http.Request) -> Option<http.Response>
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio }
 {
     let path = path_of(req)
-    if !known_host(w.hosts, req) { return .Some(unknown_host(path)) }
+    let large = req.head.chunked || req.head.content_length > SMALL_BODY
+    // The two calls an app makes with a body and no password.
+    if w.apps.is_some() && !reads(req) && (path == "/oauth/register" || path == "/oauth/token") && w.answers(req, path) is .None {
+        if large { return .Some(refuse(413, "too_large", "That request is too large.")) }
+        return .None
+    }
     if !is_api(path) || reads(req) { return .Some(w.handle(mut store, req)) }
-    if refusal(mut store, path, req) is .Some(answer) { return .Some(answer) }
-    let small = path == "/api/login" || path == "/api/logout"
-    if small && (req.head.chunked || req.head.content_length > SMALL_BODY) {
+    if w.answers(req, path) is .Some(answer) { return .Some(answer) }
+    if refusal(mut store, path, req, w.apps.is_some()) is .Some(answer) { return .Some(answer) }
+    let small = path == "/api/login" || path == "/api/logout" || path == "/api/login/connect" || path == "/api/oauth/ask"
+    if small && large {
         return .Some(refuse(413, "too_large", "That request is too large."))
     }
     .None
@@ -146,14 +205,16 @@ pub fn Web.handle(mut w: Web, mut store: core.Store, req: http.Request) -> http.
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio }
 {
     let path = path_of(req)
-    if !known_host(w.hosts, req) { return unknown_host(path) }
+    if w.answers(req, path) is .Some(answer) { return answer }
+    if w.apps.is_some() && is_oauth_path(path) { return w.oauth(mut store, path, req) }
     if !is_api(path) {
         if !reads(req) { return missing_file() }
         return w.site.serve(path, req)
     }
-    if refusal(mut store, path, req) is .Some(answer) { return answer }
+    if refusal(mut store, path, req, w.apps.is_some()) is .Some(answer) { return answer }
     try { w.api(mut store, path, req)? } catch {
         Bad { message } => bad_request(message)
+        std.os.Errno { .. } => refuse(500, "no_random", "Arivu could not do that. Try again.")
         e => from_core(e)
     }
 }

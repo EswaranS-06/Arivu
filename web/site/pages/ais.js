@@ -16,6 +16,8 @@ export async function show(root) {
   const title = h('h1', { tabindex: '-1' }, 'Connected AIs');
   const listPlace = h('div', { class: 'list-place', tabindex: '-1' }, loading());
   const keyPlace = h('div', {});
+  const appPlace = h('div', {});
+  let publicUrl = null;         // set when apps can sign in (ARIVU_PUBLIC_URL)
   const form = connectForm();
 
   root.replaceChildren(h('div', { class: 'in' }, title,
@@ -23,7 +25,8 @@ export async function show(root) {
     listPlace,
     h('section', { class: 'add', 'aria-labelledby': 'connect-title' },
       h('h2', { id: 'connect-title', class: 'sec' }, 'Connect another AI'),
-      form, keyPlace)));
+      form, keyPlace),
+    appPlace));
   title.focus();
   load();
 
@@ -55,6 +58,8 @@ export async function show(root) {
 
   async function refresh() {
     const data = await get('/connections');
+    publicUrl = data.public_url;
+    showApps();
     const text = JSON.stringify(data.items);
     if (text === last) return;
     last = text;
@@ -66,6 +71,14 @@ export async function show(root) {
     }
     if (!waiting.size) stopWatching();
     draw();
+  }
+
+  function showApps() {
+    if (!publicUrl || appPlace.firstChild) return;
+    appPlace.replaceChildren(h('section', { class: 'add', 'aria-labelledby': 'apps-title' },
+      h('h2', { id: 'apps-title', class: 'sec' }, 'Claude on the web and ChatGPT'),
+      h('p', {}, 'These connect without a key. In the app, add a custom connector with this address. It opens a page of Arivu that asks for your password.'),
+      codeBlock(`${publicUrl}/mcp`, 'the public address')));
   }
 
   function draw() {
@@ -89,7 +102,7 @@ export async function show(root) {
         h('th', { scope: 'col', class: 'hide' }, 'Last used'),
         h('th', { scope: 'col' }, h('span', { class: 'sr-only' }, 'Action')))),
       h('tbody', {}, rows.map(c => h('tr', {},
-        h('td', {}, h('b', {}, c.name)),
+        h('td', {}, h('b', {}, c.name), c.app ? h('span', { class: 'hint' }, ' signed in') : null),
         h('td', {}, statusCell(c)),
         h('td', { class: 'hide' }, c.read_only ? 'Read only' : 'Read and change'),
         h('td', { class: 'hide' }, c.used ? time(c.used) : 'Never'),
@@ -173,7 +186,9 @@ export async function show(root) {
       h('p', {}, 'Copy this key now. It is shown only now. Arivu cannot show it again. Anyone with this key can use Arivu as this AI, so keep it private.'),
       codeBlock(made.key, 'the key'),
       h('p', { class: 'hint' }, 'This page checks every 5 seconds. It shows Working as soon as the AI makes its first call.'),
-      h('p', {}, 'ChatGPT and the Claude website cannot connect to Arivu yet.'),
+      publicUrl
+        ? h('p', {}, 'Claude on the web and ChatGPT need no key. See the section below.')
+        : h('p', {}, 'ChatGPT and the Claude website need a public address first. See docs/TUNNEL.md.'),
       setupTabs(address, made.key)));
     heading.focus();
   }
@@ -315,6 +330,6 @@ function anotherApp(url, key) {
     h('p', {}, h('b', {}, 'Address (URL)')), codeBlock(url, 'the address'),
     h('p', {}, h('b', {}, 'Header name')), codeBlock('Authorization', 'the header name'),
     h('p', {}, h('b', {}, 'Header value')), codeBlock(`Bearer ${key}`, 'the header value'),
-    h('p', { class: 'hint' }, 'If the app can only start a program, or offers only a login (OAuth), it cannot use Arivu yet.'),
+    h('p', { class: 'hint' }, 'If the app can only start a program, see docs/CONNECT.md. An app that only offers a login (OAuth) needs the public address.'),
   ];
 }

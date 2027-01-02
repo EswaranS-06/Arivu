@@ -432,7 +432,7 @@ def memories():
 
 
 def connections():
-    assert api("GET", "/api/connections") == {"items": []}
+    assert api("GET", "/api/connections") == {"items": [], "public_url": None}
     made = api("POST", "/api/connections", {"name": " Web AI ", "read_only": True})
     keys(made, "id name key")
     assert made["name"] == "Web AI" and made["key"].startswith("arivu_")
@@ -440,7 +440,8 @@ def connections():
     refused("POST", "/api/connections", 400, "bad_name", {"name": "  ", "read_only": False})
     refused("POST", "/api/connections", 400, "bad_request", {"name": "x"})
     items = api("GET", "/api/connections")["items"]
-    keys(items[0], "id name read_only created used off")
+    keys(items[0], "id name read_only created used off app")
+    assert items[0]["app"] is False
     assert items[0]["read_only"] is True and items[0]["used"] is None and items[0]["off"] is None
 
     # The key works on /mcp, which is as before.

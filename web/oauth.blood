@@ -1,0 +1,703 @@
+/// Signing in for apps that cannot hold a key, such as Claude and ChatGPT on the
+/// web: OAuth 2.1 with PKCE, as the MCP authorization specification asks
+/// (modelcontextprotocol.io/specification/2026-07-28/basic/authorization).
+///
+/// Off unless `ARIVU_PUBLIC_URL` is set. Registration writes nothing: the
+/// client id carries the app's name and return addresses, signed by this server,
+/// so a stranger who registers cannot fill the disk or crowd anyone out.
+/// Client ID Metadata Documents are not offered: Arivu would have to fetch
+/// addresses that strangers send, and Claude and ChatGPT both fall back to
+/// registration. Nothing here is logged but events without names.
+namespace web
+
+/// How long a code may wait to be exchanged.
+const CODE_NS: u64 = 120000000000
+/// Codes exist only after the owner's password, so this is never reached by a stranger.
+const MAX_CODES: u64 = 20
+const MAX_REDIRECTS: u64 = 5
+const MAX_REDIRECT_BYTES: u64 = 300
+/// All return addresses together, so that the client id stays short.
+const MAX_REDIRECTS_BYTES: u64 = 1000
+const MAX_APP_NAME_CHARS: u64 = 60
+const MAX_STATE_BYTES: u64 = 1024
+const CLIENT_PREFIX: str = "arv1"
+const READ_SCOPE: str = "memory:read"
+const WRITE_SCOPE: str = "memory:write"
+const UNNAMED: str = "An app"
+
+/// A code the owner's approval has made. `connection` is set once it is used,
+/// so that a second use can end what the first one made.
+struct Code {
+    fingerprint: str,
+    client: str,
+    redirect: str,
+    challenge: str,
+    name: str,
+    write: bool,
+    expires_ns: u64,
+    connection: Option<i64>,
+    /// The password record the owner was checked against.
+    approved: str,
+}
+
+/// The codes waiting to be used. Held in memory: a restart ends them.
+struct Codes { list: Vec<Code> = [] }
+
+/// The public address.
+pub struct Apps {
+    /// `https://name[:port]`, which is also the issuer.
+    priv origin: str,
+    priv host: str,
+}
+
+/// `ARIVU_PUBLIC_URL` as an origin in lower case without a final slash, if it is
+/// an `https` address with no path.
+pub fn public_origin(text: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(text.trim())
+    if !lower.starts_with("https://") { return .None }
+    let rest = lower[8..lower.len()].clone()
+    if rest.ends_with("/") { rest = rest[0..rest.len() - 1].clone() }
+    if rest.is_empty() || rest.len() > 260 { return .None }
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '.' || b == '-' || b == ':') { return .None }
+    }
+    let parts = rest.split(":")
+    if parts.len() > 2 || parts[0].is_empty() || parts[0].ends_with(".") { return .None }
+    if parts.len() == 2 {
+        let port = std.num.parse_u64(parts[1]) ?? 0
+        if port == 0 || port > 65535 { return .None }
+    }
+    .Some("https://$rest")
+}
+
+/// `.None` when `origin` is empty or not an `https` origin: apps cannot sign in.
+pub fn Apps.at(origin: str) -> Option<Apps> {
+    let .Some(clean) = public_origin(origin) else { return .None }
+    let host = host_name(clean[8..clean.len()])
+    .Some(Apps { origin: clean, host })
+}
+
+/// What a token is made for: the MCP address.
+fn Apps.resource(a: Apps) -> str { "${a.origin}/mcp" }
+
+/// The `WWW-Authenticate` value that tells an app where to sign in.
+fn Apps.challenge(a: Apps) -> str {
+    "Bearer resource_metadata=\"${a.origin}/.well-known/oauth-protected-resource/mcp\", scope=\"$READ_SCOPE $WRITE_SCOPE\""
+}
+
+fn is_oauth_path(path: str) -> bool {
+    path.starts_with("/oauth/") || path.starts_with("/.well-known/oauth-")
+}
+
+/// All that the public name serves of the website, unless the owner has listed
+/// it in `ARIVU_HOST`: signing an app in, and nothing of the memories.
+fn is_public_path(path: str) -> bool {
+    if is_oauth_path(path) { return true }
+    match path {
+        "/api/oauth/ask" | "/api/login/connect" | "/connect.js" | "/ui.js" | "/style.css" | "/pages.css" | "/font.woff2" | "/icons.svg" => true
+        _ => false
+    }
+}
+
+@derive(std.Json)
+struct ResourceMetadata {
+    resource: str,
+    authorization_servers: Vec<str>,
+    scopes_supported: Vec<str>,
+    bearer_methods_supported: Vec<str>,
+    resource_name: str,
+}
+
+@derive(std.Json)
+struct ServerMetadata {
+    issuer: str,
+    authorization_endpoint: str,
+    token_endpoint: str,
+    registration_endpoint: str,
+    response_types_supported: Vec<str>,
+    response_modes_supported: Vec<str>,
+    grant_types_supported: Vec<str>,
+    code_challenge_methods_supported: Vec<str>,
+    token_endpoint_auth_methods_supported: Vec<str>,
+    authorization_response_iss_parameter_supported: bool,
+    scopes_supported: Vec<str>,
+}
+
+@derive(std.Json)
+struct ClientPayload { n: str, r: Vec<str>, i: str }
+
+@derive(std.Json)
+struct Registration {
+    client_id: str,
+    client_id_issued_at: i64,
+    client_name: str,
+    redirect_uris: Vec<str>,
+    grant_types: Vec<str>,
+    response_types: Vec<str>,
+    token_endpoint_auth_method: str,
+}
+
+@derive(std.Json)
+struct OauthProblem { error: str, error_description: str }
+
+@derive(std.Json)
+struct TokenReply { access_token: str, token_type: str, expires_in: i64, refresh_token: str, scope: str }
+
+@derive(std.Json)
+struct AskReply { app: str, host: str, known: bool, local: bool, may_write: bool }
+
+@derive(std.Json)
+struct AskFailure { error: ProblemBody, back: Option<str> }
+
+@derive(std.Json)
+struct Redirect { redirect: str }
+
+fn oauth_error(status: u16, code: str, message: str) -> http.Response {
+    json_text(status, std.json.encode(OauthProblem { error: code.clone(), error_description: message.clone() }))
+}
+
+fn resource_metadata(a: Apps) -> http.Response {
+    json(ResourceMetadata {
+        resource: a.resource(),
+        authorization_servers: [a.origin.clone()],
+        scopes_supported: [READ_SCOPE.clone(), WRITE_SCOPE.clone()],
+        bearer_methods_supported: ["header"],
+        resource_name: "Arivu",
+    })
+}
+
+fn server_metadata(a: Apps) -> http.Response {
+    json(ServerMetadata {
+        issuer: a.origin.clone(),
+        authorization_endpoint: "${a.origin}/oauth/authorize",
+        token_endpoint: "${a.origin}/oauth/token",
+        registration_endpoint: "${a.origin}/oauth/register",
+        response_types_supported: ["code"],
+        response_modes_supported: ["query"],
+        grant_types_supported: ["authorization_code", "refresh_token"],
+        code_challenge_methods_supported: ["S256"],
+        token_endpoint_auth_methods_supported: ["none"],
+        authorization_response_iss_parameter_supported: true,
+        scopes_supported: [READ_SCOPE.clone(), WRITE_SCOPE.clone()],
+    })
+}
+
+// ---- Registration ----
+
+/// The part of an address between `//` and the path.
+fn authority_of(uri: str) -> str {
+    let parts = uri.split("/")
+    if parts.len() < 3 { return "" }
+    parts[2].split("?")[0].clone()
+}
+
+fn is_loopback(authority: str) -> bool {
+    for name in ["localhost", "127.0.0.1", "[::1]"] {
+        if authority == name { return true }
+        let with_port = name.clone()
+        with_port.push(":")
+        if authority.starts_with(with_port) {
+            let port = std.num.parse_u64(authority[with_port.len()..authority.len()]) ?? 0
+            return port > 0 && port <= 65535
+        }
+    }
+    false
+}
+
+/// An `https` address, or `http` back to the computer the browser is on.
+fn redirect_allowed(uri: str) -> bool {
+    if uri.len() > MAX_REDIRECT_BYTES { return false }
+    for i in 0..uri.len() {
+        let b = uri.byte(i)
+        if b < '!' || b > '~' || b == '#' || b == '\\' || b == '"' || b == '<' || b == '>' { return false }
+    }
+    let secure = uri.starts_with("https://")
+    if !secure && !uri.starts_with("http://") { return false }
+    let authority = authority_of(uri)
+    if authority.is_empty() || authority.split("@").len() != 1 || authority.split("%").len() != 1 { return false }
+    secure || is_loopback(authority)
+}
+
+/// A name that cannot hide or reorder the words around it on the permission page.
+fn app_name(raw: str) -> str {
+    let out = ""
+    let count: u64 = 0
+    for c in raw.trim().chars() {
+        let code: u32 = c
+        if code < 32 || (code >= 127 && code <= 159) || code == 173 || code == 1564 || (code >= 8203 && code <= 8207) ||
+            (code >= 8232 && code <= 8238) || (code >= 8288 && code <= 8303) || code == 65279 { continue }
+        if count >= MAX_APP_NAME_CHARS { break }
+        std.text.push_char(mut out, c)
+        count += 1
+    }
+    let name = out.trim().clone()
+    if name.is_empty() { return UNNAMED.clone() }
+    name
+}
+
+fn base64(bytes: [u8]) -> str { std.enc.base64_str(bytes, std.enc.Base64.UrlNoPad) }
+
+fn signed(key: str, text: str) -> str {
+    let tag = std.crypto.hmac_sha256(std.bytes.of_str(key).view_of(), std.bytes.of_str(text).view_of())
+    std.enc.base64_str(tag, std.enc.Base64.UrlNoPad)
+}
+
+fn client_id_for(key: str, payload: ClientPayload) -> str {
+    let body = "$CLIENT_PREFIX.${base64(std.bytes.of_str(std.json.encode(payload)).view_of())}"
+    "$body.${signed(key, body)}"
+}
+
+struct Client { name: str, redirects: Vec<str> }
+
+/// The app a client id stands for, if this server signed it.
+fn client_of(key: str, client_id: str) -> Option<Client> {
+    let parts = client_id.split(".")
+    if parts.len() != 3 || parts[0] != CLIENT_PREFIX { return .None }
+    let right = signed(key, "${parts[0]}.${parts[1]}")
+    if !std.crypto.ct_eq(std.bytes.of_str(right).view_of(), std.bytes.of_str(parts[2]).view_of()) { return .None }
+    let .Ok(bytes) = try std.enc.base64_decode_vec(parts[1], std.enc.Base64.UrlNoPad) else { return .None }
+    let .Ok(doc) = try std.json.Doc.parse_bytes(bytes.view_of()) else { return .None }
+    let .Some(name) = doc.root().get("n") else { return .None }
+    let .Some(list) = doc.root().get("r") else { return .None }
+    let redirects: Vec<str> = []
+    for i in 0..list.len() {
+        let .Some(one) = list.at(i) else { break }
+        let .Some(uri) = one.as_str() else { return .None }
+        redirects.push(uri)
+    }
+    .Some(Client { name: name.as_str() ?? UNNAMED.clone(), redirects })
+}
+
+fn signing_key(mut store: core.Store) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { core.Error, std.os.Errno }
+{
+    store.app_signing_key(random_text(32)?)?
+}
+
+/// RFC 7591. Fields Arivu has no use for are ignored, as it says.
+fn register(mut store: core.Store, req: http.Request) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { core.Error, std.os.Errno }
+{
+    let .Ok(doc) = try std.json.Doc.parse_bytes(req.body_bytes()) else {
+        return oauth_error(400, "invalid_client_metadata", "The request is not valid JSON.")
+    }
+    let root = doc.root()
+    let .Some(list) = root.get("redirect_uris") else {
+        return oauth_error(400, "invalid_redirect_uri", "redirect_uris is missing.")
+    }
+    if !list.is_array() || list.len() == 0 || list.len() > MAX_REDIRECTS {
+        return oauth_error(400, "invalid_redirect_uri", "Give 1 to 5 redirect_uris.")
+    }
+    let redirects: Vec<str> = []
+    let total: u64 = 0
+    for i in 0..list.len() {
+        let .Some(one) = list.at(i) else { break }
+        let uri = one.as_str() ?? ""
+        total += uri.len()
+        if !redirect_allowed(uri) || total > MAX_REDIRECTS_BYTES {
+            return oauth_error(400, "invalid_redirect_uri", "A redirect_uri must be a short https address, or http to localhost.")
+        }
+        redirects.push(uri)
+    }
+    let name = match root.get("client_name") {
+        .Some(value) => app_name(value.as_str() ?? "")
+        .None => UNNAMED.clone()
+    }
+    let key = signing_key(mut store)?
+    let client_id = client_id_for(key, ClientPayload { n: name.clone(), r: redirects.clone(), i: random_text(9)? })
+    let reply = Registration {
+        client_id,
+        client_id_issued_at: std.sys.Clock.wall().ns / 1000000000,
+        client_name: name,
+        redirect_uris: redirects,
+        grant_types: ["authorization_code", "refresh_token"],
+        response_types: ["code"],
+        token_endpoint_auth_method: "none",
+    }
+    json_text(201, std.json.encode(reply))
+}
+
+// ---- The permission page ----
+
+/// An authorization request that can be shown to the owner.
+struct Asked {
+    client: str,
+    name: str,
+    redirect: str,
+    state: Option<str>,
+    challenge: str,
+    may_write: bool,
+}
+
+/// Why a request cannot be used. `back` is where to tell the app, once its
+/// return address is known to be its own.
+struct Unusable { message: str, back: Option<str> }
+
+fn unusable(message: str, move back: Option<str> = .None) -> Unusable { Unusable { message: message.clone(), back } }
+
+/// The one value of a field; a field given twice is refused.
+fn field(params: std.url.QueryParams, name: str) -> Option<str> fails { Unusable } {
+    let all = params.get_all(name)
+    if all.len() > 1 { fail unusable("The app sent \"$name\" twice.") }
+    if all.is_empty() { return .None }
+    .Some(all[0].clone())
+}
+
+fn with_params(uri: str, names: Vec<str>, values: Vec<str>) -> str {
+    let out = uri.clone()
+    let joined = uri.split("?").len() > 1
+    for i in 0..names.len() {
+        out.push(if joined || i > 0 { "&" } else { "?" })
+        out.push(names[i])
+        out.push("=")
+        std.url.encode_component(mut out, values[i])
+    }
+    out
+}
+
+/// The return address with `code` or `error`, the app's `state`, and the issuer
+/// (RFC 9207).
+fn answer_url(a: Apps, redirect: str, name: str, value: str, state: Option<str>) -> str {
+    let names: Vec<str> = [name.clone()]
+    let values: Vec<str> = [value.clone()]
+    if state is .Some(given) {
+        names.push("state")
+        values.push(given.clone())
+    }
+    names.push("iss")
+    values.push(a.origin.clone())
+    with_params(redirect, names, values)
+}
+
+/// Whether the `challenge` is a SHA-256 in unpadded base64url, or a verifier has
+/// the shape RFC 7636 gives it.
+fn unreserved(text: str, least: u64, most: u64) -> bool {
+    if text.len() < least || text.len() > most { return false }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '.' || b == '_' || b == '~') {
+            return false
+        }
+    }
+    true
+}
+
+/// Checks the query an app sent the owner's browser with.
+fn check_request(a: Apps, key: str, query: str) -> Asked fails { Unusable } {
+    let .Ok(params) = try std.url.QueryParams.parse(query) else { fail unusable("The address of this page is not valid.") }
+    let client_id = field(params, "client_id")? ?? ""
+    let .Some(client) = client_of(key, client_id) else {
+        fail unusable("This app is not registered with this Arivu. Remove it in the app and add it again.")
+    }
+    let redirect = field(params, "redirect_uri")? ?? ""
+    if !client.redirects.contains(redirect) {
+        fail unusable("The app asked to send you to an address it did not register, so nothing was done.")
+    }
+    let state = field(params, "state")?
+    if state is .Some(text) && text.len() > MAX_STATE_BYTES { fail unusable("The app sent a \"state\" that is too long.") }
+    // From here on the return address is the app's own, so it can be told why.
+    if !((field(params, "response_type")? ?? "") == "code") {
+        fail unusable("The app asked for a kind of sign-in Arivu does not have.", .Some(answer_url(a, redirect, "error", "unsupported_response_type", state)))
+    }
+    let challenge = field(params, "code_challenge")? ?? ""
+    let method = field(params, "code_challenge_method")? ?? ""
+    if method != "S256" || challenge.len() != 43 || !unreserved(challenge, 43, 43) {
+        fail unusable("The app did not protect the sign-in (PKCE with S256), so Arivu refuses it.", .Some(answer_url(a, redirect, "error", "invalid_request", state)))
+    }
+    let resource = field(params, "resource")?
+    if resource is .Some(wanted) && wanted != a.resource() {
+        fail unusable("The app asked for access to a different server.", .Some(answer_url(a, redirect, "error", "invalid_target", state)))
+    }
+    // Asking to read only is kept to; anything else may be offered writing.
+    let scopes = (field(params, "scope")? ?? "").split(" ")
+    let may_write = !scopes.contains(READ_SCOPE) || scopes.contains(WRITE_SCOPE)
+    Asked {
+        client: auth.fingerprint(client_id),
+        name: client.name.clone(),
+        redirect,
+        state,
+        challenge,
+        may_write,
+    }
+}
+
+fn ask_failed(move u: Unusable) -> http.Response {
+    let error = body_of("bad_app", u.message)
+    json_text(400, std.json.encode(AskFailure { error, back: u.back }))
+}
+
+/// `POST /api/oauth/ask`: what the permission page shows.
+fn Web.ask(mut w: Web, mut store: core.Store, req: http.Request) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { core.Error, Bad, std.os.Errno }
+{
+    let doc = object_of(req, ["request"])?
+    let query = need_text(doc, "request")?
+    let key = signing_key(mut store)?
+    let .Some(apps) = w.apps else { return nothing_here() }
+    let checked = try check_request(apps, key, query)
+    match checked {
+        .Ok(asked) => {
+            let host = authority_of(asked.redirect)
+            let known = asked.redirect.starts_with("https://") && (host == "claude.ai" || host == "chatgpt.com")
+            let local = is_loopback(host)
+            json(AskReply { app: asked.name.clone(), host, known, local, may_write: asked.may_write })
+        }
+        .Err(u) => ask_failed(u)
+    }
+}
+
+/// `POST /api/login/connect`: the owner's answer. Under `/api/login` so that the
+/// known browser cookie comes with it.
+fn Web.connect(mut w: Web, mut store: core.Store, req: http.Request) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { core.Error, Bad, std.os.Errno }
+{
+    let doc = object_of(req, ["request", "password", "access", "deny"])?
+    let query = need_text(doc, "request")?
+    let key = signing_key(mut store)?
+    let .Some(apps) = w.apps else { return nothing_here() }
+    let checked = try check_request(apps, key, query)
+    let asked = match move checked {
+        .Ok(found) => found
+        .Err(u) => return ask_failed(u)
+    }
+    if doc.root().get("deny") is .Some(_) {
+        if !need_flag(doc, "deny")? { fail bad("\"deny\" can only be true.") }
+        let .Some(current) = w.apps else { return nothing_here() }
+        return json(Redirect { redirect: answer_url(current, asked.redirect, "error", "access_denied", asked.state) })
+    }
+    let access = need_text(doc, "access")?
+    if !(access == "read" || access == "write") { fail bad("\"access\" must be read or write.") }
+    if access == "write" && !asked.may_write { fail bad("This app asked to read only.") }
+    let password = need_text(doc, "password")?
+    let (browser, approved) = match w.try_password(mut store, req, password)? {
+        .Right { browser, record } => (browser, record)
+        .Refused { reply } => return reply
+    }
+    let room = match (try store.app_room(asked.name)) {
+        .Ok(found) => found
+        .Err(e) => match e {
+            core.Error.BadName => store.app_room(UNNAMED)?
+            _ => fail e
+        }
+    }
+    if !room {
+        return refuse(409, "too_many_apps", "${core.MAX_SAME_NAME} apps of this name are already connected. Turn off the ones you do not use under Connected AIs, then try again.")
+    }
+    let code = random_text(32)?
+    let now = std.sys.Clock.now()
+    let cookie = w.browser_cookie(mut store, req, browser)?
+    let .Some(current) = w.apps else { return nothing_here() }
+    let redirect = answer_url(current, asked.redirect, "code", code, asked.state)
+    w.codes.keep(Code {
+        fingerprint: auth.fingerprint(code),
+        client: asked.client.clone(),
+        redirect: asked.redirect.clone(),
+        challenge: asked.challenge.clone(),
+        name: asked.name.clone(),
+        write: access == "write",
+        expires_ns: now + CODE_NS,
+        connection: .None,
+        approved,
+    }, now)
+    std.sys.Stdio.eprintln("event=app_allowed access=$access")
+    json(Redirect { redirect }).with_added_header("Set-Cookie", cookie)
+}
+
+// ---- Codes and tokens ----
+
+fn copy_code(c: Code) -> Code {
+    Code {
+        fingerprint: c.fingerprint.clone(),
+        client: c.client.clone(),
+        redirect: c.redirect.clone(),
+        challenge: c.challenge.clone(),
+        name: c.name.clone(),
+        write: c.write,
+        expires_ns: c.expires_ns,
+        connection: c.connection,
+        approved: c.approved.clone(),
+    }
+}
+
+/// Adds a code, forgetting the ones that have run out and then the oldest.
+fn Codes.keep(mut c: Codes, move code: Code, now_ns: u64) {
+    let live: Vec<Code> = []
+    for i in 0..c.list.len() {
+        if c.list[i].expires_ns > now_ns { live.push(copy_code(c.list[i])) }
+    }
+    let kept: Vec<Code> = []
+    let from = if live.len() >= MAX_CODES { live.len() - MAX_CODES + 1 } else { 0 }
+    for i in from..live.len() { kept.push(copy_code(live[i])) }
+    kept.push(move code)
+    c.list = kept
+}
+
+/// Takes the code out, if it is one that has not run out.
+fn Codes.take(mut c: Codes, fingerprint: str, now_ns: u64) -> Option<Code> {
+    let found: Option<Code> = .None
+    let rest: Vec<Code> = []
+    for i in 0..c.list.len() {
+        if c.list[i].fingerprint == fingerprint {
+            if c.list[i].expires_ns > now_ns { found = .Some(copy_code(c.list[i])) }
+        } else {
+            rest.push(copy_code(c.list[i]))
+        }
+    }
+    c.list = rest
+    found
+}
+
+fn scope_of(write: bool) -> str {
+    if write { "$READ_SCOPE $WRITE_SCOPE" } else { READ_SCOPE.clone() }
+}
+
+/// New tokens, and the fingerprints to store for them.
+struct Tokens { access: str, refresh: str }
+
+fn new_tokens() -> Tokens needs { std.sys.Random } fails { std.os.Errno } {
+    let access = auth.ACCESS_PREFIX.clone()
+    access.push(random_text(32)?)
+    let refresh = auth.REFRESH_PREFIX.clone()
+    refresh.push(random_text(32)?)
+    Tokens { access, refresh }
+}
+
+fn Tokens.pair(t: Tokens) -> core.Pair {
+    core.Pair { access: auth.fingerprint(t.access), refresh: auth.fingerprint(t.refresh) }
+}
+
+fn token_reply(t: Tokens, write: bool) -> http.Response {
+    json(TokenReply {
+        access_token: t.access.clone(),
+        token_type: "Bearer",
+        expires_in: core.ACCESS_SECONDS,
+        refresh_token: t.refresh.clone(),
+        scope: scope_of(write),
+    })
+}
+
+fn first(params: std.url.QueryParams, name: str) -> str {
+    let all = params.get_all(name)
+    if all.is_empty() { "" } else { all[0].clone() }
+}
+
+fn grant_refused() -> http.Response {
+    oauth_error(400, "invalid_grant", "The code or token is not valid. Connect again.")
+}
+
+fn Web.token(mut w: Web, mut store: core.Store, req: http.Request) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { core.Error, std.os.Errno }
+{
+    let .Ok(text) = try std.text.from_utf8_slice(req.body_bytes()) else {
+        return oauth_error(400, "invalid_request", "The request is not text.")
+    }
+    let .Ok(params) = try std.url.QueryParams.parse(text) else {
+        return oauth_error(400, "invalid_request", "The request is not form encoded.")
+    }
+    for name in ["grant_type", "code", "redirect_uri", "client_id", "code_verifier", "refresh_token", "resource", "scope"] {
+        if params.get_all(name).len() > 1 { return oauth_error(400, "invalid_request", "A field was given twice.") }
+    }
+    let grant = first(params, "grant_type")
+    if !(grant == "authorization_code" || grant == "refresh_token") {
+        return oauth_error(400, "unsupported_grant_type", "Use authorization_code or refresh_token.")
+    }
+    let key = signing_key(mut store)?
+    let client_id = first(params, "client_id")
+    let .Some(_) = client_of(key, client_id) else {
+        return oauth_error(400, "invalid_client", "This app is not registered with this Arivu.")
+    }
+    let client = auth.fingerprint(client_id)
+    let .Some(apps) = w.apps else { return nothing_here() }
+    let resource = apps.resource()
+    let wanted = first(params, "resource")
+    if !wanted.is_empty() && wanted != resource {
+        return oauth_error(400, "invalid_target", "Tokens are only given for this server.")
+    }
+    let tokens = new_tokens()?
+    if grant == "refresh_token" {
+        let old = auth.fingerprint(first(params, "refresh_token"))
+        let renewed = try store.app_refresh(old, client, resource, tokens.pair())
+        match renewed {
+            .Ok(found) => {
+                let .Some(permission) = found else { return grant_refused() }
+                return token_reply(tokens, permission is .Change)
+            }
+            // Not `invalid_grant`: the app keeps its token and tries later.
+            .Err(e) => {
+                if !(e is .Busy) { fail e }
+                return oauth_error(429, "temporarily_unavailable", "Too many renewals. Try again later.").with_added_header("Retry-After", "600")
+            }
+        }
+    }
+    let now = std.sys.Clock.now()
+    let .Some(code) = w.codes.take(auth.fingerprint(first(params, "code")), now) else { return grant_refused() }
+    // Used before: whoever holds the tokens of the first use loses them (OAuth 2.1).
+    if code.connection is .Some(made) {
+        store.connection_off(made)?
+        std.sys.Stdio.eprintln("event=code_used_twice connection=$made")
+        return grant_refused()
+    }
+    // A code is good for one try: a wrong one of these has used it up.
+    let verifier = first(params, "code_verifier")
+    let digest = std.crypto.sha256(std.bytes.of_str(verifier).view_of())
+    let proof = std.enc.base64_str(digest, std.enc.Base64.UrlNoPad)
+    if code.client != client || code.redirect != first(params, "redirect_uri") || !unreserved(verifier, 43, 128) || proof != code.challenge {
+        return grant_refused()
+    }
+    let permission = if code.write { core.Permission.Change } else { core.Permission.ReadOnly }
+    let added = match (try store.app_add(code.name, permission, client, resource, tokens.pair(), code.approved)) {
+        .Ok(made) => Result<i64, core.Error>.Ok(made)
+        .Err(e) => match e {
+            core.Error.BadName => try store.app_add(UNNAMED, permission, client, resource, tokens.pair(), code.approved)
+            _ => Result<i64, core.Error>.Err(e)
+        }
+    }
+    let id = match added {
+        .Ok(made) => made
+        .Err(e) => match e {
+            // The password was changed after the owner allowed the app.
+            core.Error.OwnerOnly => return grant_refused()
+            core.Error.NameTaken => return oauth_error(400, "invalid_grant", "Too many apps of this name are connected. Turn some off under Connected AIs.")
+            _ => fail e
+        }
+    }
+    code.connection = .Some(id)
+    let write = code.write
+    w.codes.keep(code, now)
+    token_reply(tokens, write)
+}
+
+/// `/oauth/...` and `/.well-known/oauth-...`.
+fn Web.oauth(mut w: Web, mut store: core.Store, path: str, req: http.Request) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let .Some(apps) = w.apps else { return missing_file() }
+    let get = reads(req)
+    let post = req.method() is .Post
+    match path {
+        "/.well-known/oauth-protected-resource" | "/.well-known/oauth-protected-resource/mcp" if get => resource_metadata(apps)
+        "/.well-known/oauth-authorization-server" if get => server_metadata(apps)
+        // The page keeps its opener, because an app may wait in the window that
+        // opened it.
+        "/oauth/authorize" if get => w.site.serve("/connect.html", req, false)
+        "/oauth/register" | "/oauth/token" if post => {
+            try {
+                if path == "/oauth/register" { register(mut store, req)? } else { w.token(mut store, req)? }
+            } catch {
+                std.os.Errno { .. } => oauth_error(503, "temporarily_unavailable", "Try again.")
+                e => {
+                    let code = e.code()
+                    std.sys.Stdio.eprintln("event=oauth_error code=$code")
+                    oauth_error(503, "temporarily_unavailable", "Try again.")
+                }
+            }
+        }
+        _ => missing_file()
+    }
+}

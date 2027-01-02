@@ -34,3 +34,14 @@ test "only a well formed Bearer header gives a key" {
     assert bearer_key("Bearer$odd").is_none()
     assert bearer_key("Beare$odd").is_none()
 }
+
+test "an access token has its own shape and is never taken for a key" {
+    let token = ACCESS_PREFIX.clone()
+    for i in 0..43 { token.push("A") }
+    assert (bearer_access("Bearer $token") ?? "") == token
+    assert bearer_key("Bearer $token").is_none()
+    let key = "arivu_"
+    for i in 0..43 { key.push("A") }
+    assert bearer_access("Bearer $key").is_none()
+    for bad in ["", "Bearer ", token.clone(), "Basic $token", "Bearer ${token}x"] { assert bearer_access(bad).is_none() }
+}

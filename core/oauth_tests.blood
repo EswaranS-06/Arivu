@@ -1,0 +1,178 @@
+/// Apps that signed in: their tokens end, rotate and are refused by rule.
+namespace core
+
+const PLACE: str = "https://a.example/mcp"
+
+fn pair(name: str) -> Pair {
+    let access = name.clone()
+    access.push("-access")
+    let refresh = name.clone()
+    refresh.push("-refresh")
+    Pair { access, refresh }
+}
+
+/// Runs one statement on the file, as time passing would change it.
+fn later(dir: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw("$dir/arivu.db")?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+fn live(mut s: Store, access: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    s.app_for(access, PLACE)?.is_some()
+}
+
+test "apps: an access token opens its own connection, on its own server, for an hour" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        let id = s.app_add("Claude", .ReadOnly, "client", PLACE, pair("one"))?
+        let .Some(found) = s.app_for("one-access", PLACE)? else { assert false; return }
+        assert found.id == id && found.name == "Claude" && found.app && found.permission == Permission.ReadOnly
+        assert s.app_for("one-access", "https://b.example/mcp")?.is_none()
+        assert !live(mut s, "one-refresh")?
+        // The token is not a key, and the key list marks which is which.
+        assert s.connection_for("one-access")?.is_none()
+        let _ = s.connection_add("Laptop", "abc", .Change)?
+        let all = s.connections()?
+        assert all[0].app && !all[1].app
+        later(dir, "UPDATE oauth SET access_until = 1")?
+        assert !live(mut s, "one-access")?
+    }
+}
+
+test "apps: a second app of the same name gets a number" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        let _ = s.app_add("Claude", .Change, "client", PLACE, pair("one"))?
+        let _ = s.app_add("claude", .Change, "client", PLACE, pair("two"))?
+        assert s.connections()?[1].name == "claude 2"
+    }
+}
+
+test "apps: a refresh token works once, and the old access token ends with it" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        let _ = s.app_add("Claude", .Change, "client", PLACE, pair("one"))?
+        assert s.app_refresh("one-refresh", "other client", PLACE, pair("no"))?.is_none()
+        assert s.app_refresh("one-refresh", "client", "https://b.example/mcp", pair("no"))?.is_none()
+        assert s.app_refresh("one-refresh", "client", PLACE, pair("two"))? == .Some(Permission.Change)
+        assert !live(mut s, "one-access")? && live(mut s, "two-access")?
+        // Repeated at once, as after a lost answer: refused, nothing else ends.
+        assert s.app_refresh("one-refresh", "client", PLACE, pair("no"))?.is_none()
+        assert live(mut s, "two-access")?
+        // Used again later: taken as stolen, and the connection is turned off.
+        later(dir, "UPDATE oauth_spent SET spent = 1")?
+        assert s.app_refresh("one-refresh", "client", PLACE, pair("no"))?.is_none()
+        assert !live(mut s, "two-access")?
+        assert s.app_refresh("two-refresh", "client", PLACE, pair("no"))?.is_none()
+        assert s.connections()?[0].off.is_some()
+    }
+}
+
+test "apps: an unused refresh token ends, and turning an app off ends both tokens at once" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        let _ = s.app_add("Claude", .Change, "client", PLACE, pair("one"))?
+        later(dir, "UPDATE oauth SET refresh_until = 1")?
+        assert s.app_refresh("one-refresh", "client", PLACE, pair("no"))?.is_none()
+        let second = s.app_add("ChatGPT", .Change, "client", PLACE, pair("two"))?
+        assert live(mut s, "two-access")?
+        s.connection_off(second)?
+        assert !live(mut s, "two-access")?
+        assert s.app_refresh("two-refresh", "client", PLACE, pair("no"))?.is_none()
+    }
+}
+
+test "apps: a file from before signing in is upgraded and keeps its keys" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        {
+            let s = open(dir)?
+            defer close(move s)
+            let _ = s.connection_add("Laptop", "abc", .Change)?
+            let _ = add(mut s, "Kept", "text")?
+        }
+        later(dir, "DROP TABLE oauth")?
+        later(dir, "DROP TABLE oauth_spent")?
+        later(dir, "PRAGMA user_version = 4")?
+        let s = open(dir)?
+        defer close(move s)
+        assert s.connection_for("abc")?.is_some()
+        assert s.find("Kept")?.is_some()
+        let _ = s.app_add("Claude", .Change, "client", PLACE, pair("one"))?
+    }
+}
+
+test "apps: a new password turns every app off and leaves keys" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        s.password_set("old")?
+        let _ = s.connection_add("Laptop", "abc", .Change)?
+        let _ = s.app_add("Claude", .Change, "client", PLACE, pair("one"), "old")?
+        s.password_set("new")?
+        assert !live(mut s, "one-access")?
+        assert s.app_refresh("one-refresh", "client", PLACE, pair("no"))?.is_none()
+        assert s.connection_for("abc")?.is_some()
+        let all = s.connections()?
+        assert all[0].off.is_none() && all[1].off.is_some()
+        // An approval given with the old password is no longer good.
+        assert code_of(try add_app(mut s, "old")) == "owner_only"
+        assert code_of(try add_app(mut s, "new")) == "ok"
+    }
+}
+
+fn add_app(mut s: Store, approved: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let _ = s.app_add("Claude", .Change, "client", PLACE, pair("two"), approved)?
+}
+
+test "apps: fifty of one name fill it, and ones that ended make room" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        for i in 0..50 { let _ = s.app_add("Claude", .Change, "client", PLACE, pair("p$i"))? }
+        assert !s.app_room("Claude")? && s.app_room("ChatGPT")?
+        assert code_of(try add_app(mut s, "")) == "name_taken"
+        later(dir, "UPDATE oauth SET refresh_until = 1 WHERE connection = 7")?
+        assert s.app_room("Claude")?
+        assert code_of(try add_app(mut s, "")) == "ok"
+        assert s.connections()?[6].off.is_some()
+    }
+}
+
+test "apps: a connection renews only so often, and keeps its token when told to wait" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = open(dir)?
+        defer close(move s)
+        let _ = s.app_add("Claude", .Change, "client", PLACE, pair("r0"))?
+        for i in 0..10 { assert s.app_refresh("r$i-refresh", "client", PLACE, pair("r${i + 1}"))?.is_some() }
+        assert code_of(try renew(mut s, "r10-refresh")) == "busy"
+        assert live(mut s, "r10-access")?
+        assert scalar(mut s.db, "SELECT count(*) FROM oauth_spent", [])? == .Some(10)
+        later(dir, "UPDATE oauth_spent SET spent = spent - 3700000000000")?
+        assert code_of(try renew(mut s, "r10-refresh")) == "ok"
+    }
+}
+
+fn renew(mut s: Store, refresh: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let _ = s.app_refresh(refresh, "client", PLACE, pair("next"))?
+}

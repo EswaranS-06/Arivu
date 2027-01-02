@@ -2,52 +2,40 @@
 
 [Back to the README](../README.md)
 
-Arivu does not make backups by itself yet. Make one now and then, and always before an update.
+All your memories, old versions, Trash, keys and your website password are in one file: `state/arivu.db`, inside the Arivu folder. Keys and the password are stored only as fingerprints. **Your memories are not encrypted.** Keep backups where only you can read them.
 
-All your memories, old versions, Trash and keys are in one folder: `state`, inside the Arivu folder. The keys of your connected AIs are stored only as fingerprints. The one exception: if you set up an AI provider, its API key is in `state/ai.json` as plain text, so do not copy that file into a backup you share. **Your memories in it are not encrypted.** Keep backups where only you can read them.
+## Every night, by itself
 
-## Make a backup
+[`tools/install-service.sh`](INSTALL.md#keep-it-running) makes a backup every night at 02:30, or soon after the computer is next on. They go to `~/arivu-backups`, one file a day, such as `arivu-2027-01-31.db`. The newest 14 days are kept. Each one is checked with normal SQLite before it counts.
 
-1. Stop Arivu. Press `Ctrl+C` in its window, or, if it runs in the background:
+To save them elsewhere, set `ARIVU_BACKUP_DIR` in `~/.config/arivu/arivu.env`.
 
-   ```bash
-   pkill -f '^build/arivu$'
-   ```
+**The backups are on the same disk as your memories.** If the disk breaks, both are gone, so copy a backup to another computer or drive now and then.
 
-2. Copy the memory file, with today's date in the name:
+A backup holds only the memory file. It does not hold `state/ai.json` (your AI provider's API key) or the model file.
 
-   ```bash
-   cd ~/arivu
-   mkdir -p -m 700 ~/arivu-backups
-   tar -czf ~/arivu-backups/arivu-$(date +%F).tar.gz state/arivu.db*
-   ```
+## Make a backup now
 
-3. Start Arivu again:
-
-   ```bash
-   ./run.sh
-   ```
-
-The `*` matters. Beside `arivu.db` there can be `arivu.db-wal` and `arivu.db-shm`, which may hold your newest changes. Never copy only one of them, and do not copy while Arivu is running: the copy could be incomplete.
-
-## Check a backup
-
-If you have `sqlite3` (`sudo apt-get install -y sqlite3`), you can check that a backup is good without touching your real memories:
+Arivu may keep running:
 
 ```bash
-mkdir /tmp/arivu-check
-tar -xzf ~/arivu-backups/arivu-2027-01-31.tar.gz -C /tmp/arivu-check
-sqlite3 /tmp/arivu-check/state/arivu.db "pragma integrity_check; select count(*) || ' memories' from memory where trashed is null;"
-rm -r /tmp/arivu-check
+cd ~/arivu
+python3 -I tools/backup.py
 ```
 
-Use the name of your own file. It should say `ok`, and then how many memories there are.
+It replaces today's file. With the service installed, `systemctl --user start arivu-backup` does the same with your settings. If you changed `ARIVU_STATE` or `ARIVU_BACKUP_DIR`, put them in front of the command.
+
+See if the nightly ones worked:
+
+```bash
+journalctl --user -u arivu-backup -n 5
+```
 
 ## Restore a backup
 
 This puts back everything as it was on that day. Changes made after the backup are not in it.
 
-1. Stop Arivu.
+1. Stop Arivu: `systemctl --user stop arivu`, or `Ctrl+C` in its window.
 2. Move the present memories aside. Do not delete them until you know that the restore is good:
 
    ```bash
@@ -55,22 +43,30 @@ This puts back everything as it was on that day. Changes made after the backup a
    mv state state-before-restore
    ```
 
-3. Unpack the backup:
+3. Restore, using the name of your own file:
 
    ```bash
-   mkdir -m 700 state
-   tar -xzf ~/arivu-backups/arivu-2027-01-31.tar.gz
+   python3 -I tools/restore.py ~/arivu-backups/arivu-2027-01-31.db
    ```
 
-4. Start Arivu with `./run.sh`, and ask your AI to list the newest memories.
+   It checks the backup first, and never overwrites a memory file.
 
-Keys go back to that day too. A key made after the backup no longer works, and **a key you turned off after the backup works again**. Look at `./run.sh key list`, and turn off what should be off.
+4. Bring back the model file and your AI provider settings, if you had them:
+
+   ```bash
+   cp -a state-before-restore/model state/
+   cp -a state-before-restore/ai.json state/
+   ```
+
+5. Start Arivu (`systemctl --user start arivu`, or `./run.sh`), and ask your AI to list the newest memories.
+
+Keys go back to that day too. A key made after the backup no longer works, and **a key you turned off after the backup works again**. The same is true for apps that signed in. Look at `./run.sh key list` and at Connected AIs, and turn off what should be off.
 
 ## Move to another computer
 
 1. Make a backup on the old computer.
 2. [Install Arivu](../README.md#start-in-5-steps) on the new one, but do not make keys.
-3. Copy the backup file over, and restore it as above.
+3. Copy the backup file over, and restore it as above. Make the [model file](INSTALL.md#search-by-meaning) again.
 4. Change the address in your AI apps if it is different. Their keys still work.
 
 Do not let both computers go on with the same memories. They do not stay the same by themselves.

@@ -2,10 +2,12 @@
 
 Last updated: 2 January 2027
 
-**Now:** stages 0, 1 and 2 are done. Stage 3 (search and links) is built and `./check.sh` passes. The pages that show suggestions and the dashed lines are website work and are not covered here.
+**Now:** stage 5 (web chatbots) is built and `./check.sh` passes; it is not tried with the real Claude or ChatGPT and is not committed. See "Stage 5" below. Stages 0, 1 and 2 are done. Stage 3 (search and links) is built and `./check.sh` passes. The pages that show suggestions and the dashed lines are website work and are not covered here.
 **Next:** the owner restarts the server with the new build and tries search and suggestions. On branch `arivu-api`: add a Gemini key under Settings and press Test.
 
 **Address:** port 9010. The owner asked for 9000, but another app on the server uses it. Test over the private Tailscale network first. Cloudflare Tunnel comes later, in stage 5.
+
+**Stage 6:** built on 2 January 2027 and `./check.sh` passes; see "Stage 6: finish" below. Next for the lead: install the service with `tools/install-service.sh`.
 
 **Guides for users:** `README.md`, and `docs/INSTALL.md`, `CONNECT.md`, `USING.md`, `BACKUP.md`, `TROUBLESHOOTING.md`, `DEVELOPING.md`. Their commands were followed from an empty Debian 13 machine on 1 January 2027. Update them when a command, message or stage changes, and change the branch name in the README when `arivu-new` becomes `main`.
 
@@ -16,8 +18,8 @@ Last updated: 2 January 2027
 - [x] 2 First AI connected
 - [x] 3 Search and links (built; waiting for the owner)
 - [ ] 4 Website
-- [ ] 5 Web chatbots
-- [ ] 6 Finish
+- [ ] 5 Web chatbots (built; waiting for a public address and the real apps)
+- [ ] 6 Finish (built and measured; the real service is not installed yet, and the final review is open)
 
 ## Stage 1: memory core
 
@@ -111,7 +113,7 @@ Last updated: 2 January 2027
 
 ### Known limits
 
-- Someone without a key who can reach the port can keep all 1,000 connections full by opening about 70 a second; everyone else is refused while they do. Look at this again before stage 5.
+- Someone without a key who can reach the port can keep all 1,000 connections full by opening about 70 a second; everyone else is refused while they do. Looked at again in stage 5: the `http` package has one time limit for all connections and no way to drop the oldest idle one, so it is unchanged. Through a Cloudflare Tunnel a stranger talks to Cloudflare, not to this port; how much that protects is not tested.
 - A request that takes more than 15 s to upload is refused.
 - The 1,000 connections need a process limit of at least 1,024 open files.
 - A rename or merge holds every rewritten text in memory until it commits.
@@ -217,6 +219,71 @@ Server side of "AI provider" in `docs/WEB.md`; `./check.sh` passes. It replaces 
 - A C-backed layer such as `tls.awslc` can only be provided in `main` (or a test), and its `Dep` needs `allow_ffi: true`.
 - `test` is a keyword, so it cannot name a field. The JSON node type is `std.json.DocNode`; the character type is `std.text.Char`.
 
+## Stage 5: web chatbots (2 January 2027)
+
+OAuth for apps that cannot hold a key, off unless `ARIVU_PUBLIC_URL` is set. Contract in "Apps that sign in" in `docs/WEB.md`; steps for the owner in `docs/TUNNEL.md` and `docs/CONNECT.md`. `search` and `fetch` were added because OpenAI's developer page asks for them for deep research and company knowledge.
+
+**Check still open:** ChatGPT and Claude web each save and find a memory.
+
+### Decisions
+
+- Registration is RFC 7591 only, and writes nothing (a signed client id). Client ID Metadata Documents are not advertised: Arivu would have to fetch addresses strangers send. Claude's and OpenAI's documents say they then register.
+- The public name does not serve the website unless it is in `ARIVU_HOST`.
+- The permission page is the one page without `Cross-Origin-Opener-Policy`, so an app that opened it in a window can still hear back.
+- Schema step 5: tables `oauth`, `oauth_spent`. An upgrade from step 4 was tried with a copy made by the build before: keys and memories kept, `integrity_check` ok, and the older build then refuses the file (`newer_schema`). **Back up before the first start, and restart the running server after any new `./run.sh` command.**
+
+### Known limits
+
+- Not tried: the real Claude, ChatGPT, Gemini or Grok, a real Cloudflare Tunnel, or the permission page in a real browser.
+- ChatGPT's per-tool `securitySchemes` are not sent: Blood's MCP package has no field for them. Every call already needs sign-in.
+- The return address is matched exactly, so a loopback app that changes port must register again.
+- A new password turns off every app that signed in; each has to connect again.
+- An app can renew 10 times an hour; more is answered 429.
+- Connecting the same app again adds another connection (`Claude 2`). Turn the old one off.
+- While strangers keep guessing on the public name, the permission page there makes the owner wait too; the private address still works (see `TUNNEL.md`).
+- Codes are held in memory: a restart within 2 minutes of "Allow" means connecting again.
+- `ais.js` shows the public address section only when `ARIVU_PUBLIC_URL` is set.
+
+### Blood traps found
+
+- `let .Some(x) = w.field` gives a copy: changing `x` does not change `w.field`. Keep state that changes in its own field.
+- A closure that captures cannot be kept in a `let`; write a function.
+- `std.crypto.sha256` gives an array with no `view_of`; pass it straight to `std.enc`.
+- `\u` in a string needs braces: `\u{202e}`.
+
+## Stage 6: finish (2 January 2027)
+
+`./check.sh` passes, now with a backup and restore test.
+
+### Code
+
+`tools/backup.py`, `tools/restore.py`, `tools/install-service.sh`, `tools/uninstall-service.sh`, `tests/ops/run_backup.py`, `tests/perf/run_perf.py`.
+
+### How it behaves
+
+- Backup: normal SQLite's online backup of `arivu.db` only, checked with `integrity_check`, then named `arivu-YYYY-MM-DD.db` in `~/arivu-backups` (`ARIVU_BACKUP_DIR`). The newest 14 daily files are kept. `state/ai.json` and the model are not included.
+- Service: user units `arivu.service`, `arivu-backup.service` and `arivu-backup.timer` (02:30, made up after the next start if missed). Settings in `~/.config/arivu/arivu.env`, outside the repository. `Restart=always` every 5 seconds, so an address that is not there yet at boot is retried.
+- Tried with temporary unit names on port 9049: the missing address was retried and the server came up once the setting was good; `kill -9` was restarted; the backup unit and timer worked; uninstall removed them. **Not tried: a real reboot.**
+- The restore test runs 8 backups while the server saves, restores into an empty folder, and starts the server on it.
+
+### Targets (release build, this server, 5,000 made-up memories)
+
+Run again with `python3 -I tests/perf/run_perf.py BINARY [--large]`. Times are seen by a client on the same computer.
+
+| Target (goal) | Sample-sized (480 bytes, 5,139 passages) | About 3 KB each (24,887 passages) |
+|---|---|---|
+| Server memory (under 150 MB) | 35 MB after start, 82 MB highest: met | 51 and 97 MB: met |
+| Start (under 1 s) | 0.03 s, files not cached 0.48 s: met | 0.10 s, not cached 0.11 s: met |
+| Start, once, on a file with no search index | 1.55 s: **over** | 8.53 s: **over** |
+| Search (under 50 ms) | median 6 ms, worst 24 ms: met | median 29 ms, 95% 76 ms, worst 108 ms: **missed** |
+| First website load (under 150 KB) | 102 KB signed in, 71 KB sign-in screen: met | 106 KB: met |
+| Program and model (under 40 MB) | 10.1 + 17.7 = 27.7 MB: met | the same |
+
+- **Missed: search with long memories.** About 1 search in 5 took over 50 ms, and the first search after a save had a median of 64 ms. Cost grows with passages, not memories (see stage 3).
+- "Files not cached" only asks Linux to drop them; it is not a start after a real reboot.
+- The first load was added up from the files and replies the pages ask for, with gzip and headers. No real browser was used.
+- The memory number is the server process only, not the short-lived process that calls an AI provider.
+
 ## Stage 0 tasks
 
 Do them in this order. Tasks 3 and 4 can run together.
@@ -301,7 +368,7 @@ The server side of `docs/WEB.md` is done and `./check.sh` passes (135 Blood test
 
 ### Commands
 
-- `./run.sh password`: set the website password. Asks twice without showing it; when stdin is not a terminal it reads the first line. At least 10 characters. It signs every browser out. It works while the server runs.
+- `./run.sh password`: set the website password. Asks twice without showing it; when stdin is not a terminal it reads the first line. At least 10 characters. It signs every browser out and turns off every app that signed in (keys stay). It works while the server runs.
 - Settings: `ARIVU_SITE` (default `./web/site`, relative to where Arivu is started), `ARIVU_HTTPS=1` (the cookie gets `Secure`; any value but `1`, `0` or empty stops the start).
 - `python3 -I tests/web/run_web.py BINARY`: every route of `WEB.md` over real HTTP, about 4 s.
 

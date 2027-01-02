@@ -67,8 +67,8 @@ test "only digits are a number in a path" {
 
 test "times are seconds, and a missing value is null in JSON" {
     assert seconds(1999999999) == 1
-    let text = std.json.encode(ConnectionOut { id: 1, name: "A", read_only: false, created: 2, used: .None, off: .Some(3) })
-    assert text == "{\"id\":1,\"name\":\"A\",\"read_only\":false,\"created\":2,\"used\":null,\"off\":3}"
+    let text = std.json.encode(ConnectionOut { id: 1, name: "A", read_only: false, created: 2, used: .None, off: .Some(3), app: false })
+    assert text == "{\"id\":1,\"name\":\"A\",\"read_only\":false,\"created\":2,\"used\":null,\"off\":3,\"app\":false}"
 }
 
 test "a snippet is the start of the text as one line" {

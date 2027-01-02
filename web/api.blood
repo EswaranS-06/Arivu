@@ -112,10 +112,10 @@ struct RelatedRow { id: i64, title: str, why: str }
 struct RelatedOut { items: Vec<RelatedRow> }
 
 @derive(std.Json)
-struct ConnectionOut { id: i64, name: str, read_only: bool, created: i64, used: Option<i64>, off: Option<i64> }
+struct ConnectionOut { id: i64, name: str, read_only: bool, created: i64, used: Option<i64>, off: Option<i64>, app: bool }
 
 @derive(std.Json)
-struct Connections { items: Vec<ConnectionOut> }
+struct Connections { items: Vec<ConnectionOut>, public_url: Option<str> }
 
 @derive(std.Json)
 struct NewKey { id: i64, name: str, key: str }
@@ -388,7 +388,7 @@ fn graph(mut store: core.Store, req: http.Request) -> http.Response
     }
 }
 
-fn connections(mut store: core.Store) -> http.Response
+fn connections(mut store: core.Store, move public_url: Option<str>) -> http.Response
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
     fails { core.Error }
 {
@@ -402,9 +402,10 @@ fn connections(mut store: core.Store) -> http.Response
             created: seconds(all[i].created),
             used: later(all[i].used),
             off: later(all[i].off),
+            app: all[i].app,
         })
     }
-    json(Connections { items })
+    json(Connections { items, public_url })
 }
 
 fn connect_ai(mut store: core.Store, req: http.Request) -> http.Response
@@ -428,7 +429,7 @@ fn connect_ai(mut store: core.Store, req: http.Request) -> http.Response
 
 fn Web.api(mut w: Web, mut store: core.Store, path: str, req: http.Request) -> http.Response
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio }
-    fails { core.Error, Bad }
+    fails { core.Error, Bad, std.os.Errno }
 {
     // Any use of the website takes in a finished answer and clears its files.
     w.jobs.poll(std.sys.Clock.now())
@@ -467,7 +468,7 @@ fn Web.api(mut w: Web, mut store: core.Store, path: str, req: http.Request) -> h
             "changes" if get => changes(mut store, req)?
             "trash" if get => trash(mut store, req)?
             "graph" if get => graph(mut store, req)?
-            "connections" if get => connections(mut store)?
+            "connections" if get => connections(mut store, w.public_url())?
             "connections" if post => connect_ai(mut store, req)?
             "ai" if get => ai_info(w.jobs.state)
             "ai" if method is .Put => ai_save(w.jobs.state, req)?
@@ -478,7 +479,11 @@ fn Web.api(mut w: Web, mut store: core.Store, path: str, req: http.Request) -> h
             _ => nothing_here()
         }
         4 => {
-            if what == "trash" && parts[3] == "empty" && post {
+            if what == "oauth" && parts[3] == "ask" && post {
+                w.ask(mut store, req)?
+            } else if what == "login" && parts[3] == "connect" && post {
+                w.connect(mut store, req)?
+            } else if what == "trash" && parts[3] == "empty" && post {
                 let _ = object_of(req, [])?
                 let emptied = store.empty_trash(owner())?
                 json(CountOut { count: emptied.count })

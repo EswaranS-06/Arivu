@@ -57,7 +57,7 @@ def load():
         m = STATE["memories"][i]
         save(m, "remove", "Codex", now() - 3000, trashed=now() - 3000)
     for n, (name, used, off) in enumerate([("Claude Code", now() - 120, None), ("Codex", now() - 90000, None), ("Old laptop", None, now() - 500000), ("Antigravity", None, None)]):
-        STATE["connections"].append({"id": n + 1, "name": name, "read_only": n == 1, "created": now() - 900000, "used": used, "off": off})
+        STATE["connections"].append({"id": n + 1, "name": name, "read_only": n == 1, "created": now() - 900000, "used": used, "off": off, "app": False})
 
 
 SAMPLE = """A page to test every kind of text. See [[Nothing here yet]].
@@ -323,11 +323,11 @@ def route(method, path, q, body):
         change("empty_trash", gone)
         return {"count": len(gone)}
     if path == "/api/connections" and method == "GET":
-        return {"items": STATE["connections"]}
+        return {"items": STATE["connections"], "public_url": None}
     if path == "/api/connections":
         if any(c["name"].lower() == body["name"].lower() and not c["off"] for c in STATE["connections"]):
             raise Refused(409, "name_taken", "Another AI already has this name. Choose a different one.")
-        c = {"id": len(STATE["connections"]) + 1, "name": body["name"], "read_only": body["read_only"], "created": now(), "used": None, "off": None}
+        c = {"id": len(STATE["connections"]) + 1, "name": body["name"], "read_only": body["read_only"], "created": now(), "used": None, "off": None, "app": False}
         STATE["connections"].append(c)
         return {"id": c["id"], "name": c["name"], "key": "arivu_MADE-UP-KEY-FOR-TESTS-0123456789abcdefghijk"}
     if part[0] == "connections":

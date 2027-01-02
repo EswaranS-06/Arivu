@@ -61,7 +61,7 @@ One job runs at a time. Restarting Arivu forgets the results and stops waiting f
 
 ## Change or forget your password
 
-Run `./run.sh password` again. This signs out every browser.
+Run `./run.sh password` again. This signs out every browser and turns off every app that signed in, such as Claude or ChatGPT on the web. Keys keep working.
 
 ## Keep in mind
 

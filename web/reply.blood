@@ -3,11 +3,13 @@ namespace web
 
 const CSP: str = "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 
-fn secured(move r: http.Response) -> http.Response {
-    r.with_added_header("Content-Security-Policy", CSP)
+/// `alone`: a page that may be opened by no other site's window.
+fn secured(move r: http.Response, alone: bool = true) -> http.Response {
+    let reply = r.with_added_header("Content-Security-Policy", CSP)
         .with_added_header("X-Content-Type-Options", "nosniff")
         .with_added_header("Referrer-Policy", "no-referrer")
-        .with_added_header("Cross-Origin-Opener-Policy", "same-origin")
+    if !alone { return reply }
+    reply.with_added_header("Cross-Origin-Opener-Policy", "same-origin")
 }
 
 fn json_text(status: u16, move body: str) -> http.Response {

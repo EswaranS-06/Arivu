@@ -183,6 +183,8 @@ test "limits: open_waiting waits for a lock as long as it was told to" {
         run(mut writer.db, "DROP TABLE passage_words")?
         run(mut writer.db, "DROP TABLE passage")?
         run(mut writer.db, "DROP TABLE pending")?
+        run(mut writer.db, "DROP TABLE oauth")?
+        run(mut writer.db, "DROP TABLE oauth_spent")?
         run(mut writer.db, "DROP TABLE connection")?
         run(mut writer.db, "DROP TABLE setting")?
         run(mut writer.db, "DROP TABLE session")?

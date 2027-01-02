@@ -11,7 +11,7 @@ const MODEL_NAME: str = "model/arivu-embed-v1.bin"
 @derive(Copy, Eq, Show)
 struct Bind { addr: u32, port: u16 }
 
-struct Settings { bind: Bind, bind_text: str, state: str, site: str, https: bool, hosts: Vec<str>, model: str }
+struct Settings { bind: Bind, bind_text: str, state: str, site: str, https: bool, hosts: Vec<str>, model: str, public_url: str }
 
 /// A setting that cannot be used. `message` tells the owner what to change.
 struct BadSetting { message: str }
@@ -45,7 +45,7 @@ fn host_list(text: str) -> Vec<str> {
     hosts
 }
 
-/// Reads `ARIVU_BIND`, `ARIVU_STATE`, `ARIVU_SITE`, `ARIVU_HTTPS`, `ARIVU_HOST` and `ARIVU_MODEL`, and creates the state folder if it is missing.
+/// Reads `ARIVU_BIND`, `ARIVU_STATE`, `ARIVU_SITE`, `ARIVU_HTTPS`, `ARIVU_HOST`, `ARIVU_MODEL` and `ARIVU_PUBLIC_URL`, and creates the state folder if it is missing.
 fn load_settings() -> Settings needs { std.sys.Env, std.sys.Fs } fails { BadSetting } {
     let bind_text = std.sys.Env.var("ARIVU_BIND") ?? DEFAULT_BIND.clone()
     let bind = parse_bind(bind_text)?
@@ -58,7 +58,11 @@ fn load_settings() -> Settings needs { std.sys.Env, std.sys.Fs } fails { BadSett
     let hosts = host_list(std.sys.Env.var("ARIVU_HOST") ?? "")
     let state = load_state()?
     let model = std.sys.Env.var("ARIVU_MODEL") ?? std.path.join(state, MODEL_NAME)
-    Settings { bind, bind_text, state, site, https, hosts, model }
+    let public_url = (std.sys.Env.var("ARIVU_PUBLIC_URL") ?? "").trim().clone()
+    if !public_url.is_empty() && web.public_origin(public_url).is_none() {
+        fail BadSetting { message: "ARIVU_PUBLIC_URL must be an https address with no path, such as https://memory.example.com." }
+    }
+    Settings { bind, bind_text, state, site, https, hosts, model, public_url }
 }
 
 /// The key commands need only this, so a bad address does not stop them.

@@ -12,21 +12,27 @@ const SNIPPET_LEAST: u64 = 60
 const TOUCHED_SHOWN: u64 = 5
 
 /// Who is calling: the connection's own id, name and permission.
-pub struct Caller { pub id: i64, pub name: str, pub permission: core.Permission }
+pub struct Caller {
+    pub id: i64,
+    pub name: str,
+    pub permission: core.Permission,
+    /// The public address, for the links in `search` and `fetch`.
+    pub public: str = "",
+}
 
 /// The reply, and for the log the error code of a refused call.
 pub struct Answer { pub result: mcp.Tool.Result, pub code: Option<str> }
 
 pub fn known(name: str) -> bool {
     match name {
-        "memory_search" | "memory_read" | "memory_create" | "memory_alter" | "memory_update" | "memory_append" | "memory_link" | "memory_merge" | "memory_remove" | "memory_undo" => true
+        "memory_search" | "memory_read" | "memory_create" | "memory_alter" | "memory_update" | "memory_append" | "memory_link" | "memory_merge" | "memory_remove" | "memory_undo" | "search" | "fetch" => true
         _ => false
     }
 }
 
 fn changes_memories(name: str, args: std.json.DocNode) -> bool {
     match name {
-        "memory_search" | "memory_read" => false
+        "memory_search" | "memory_read" | "search" | "fetch" => false
         "memory_link" => match args.get("action") {
             .Some(action) => !((action.as_str() ?? "") == "list")
             .None => true
@@ -48,7 +54,8 @@ pub fn call(mut store: core.Store, caller: Caller, name: str, arguments: str) ->
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
 {
     try {
-        Answer { result: run_tool(mut store, caller, name, arguments)?, code: .None }
+        let public = caller.public.clone()
+        Answer { result: run_tool(mut store, caller, name, arguments, public)?, code: .None }
     } catch {
         Refused { message, data, code } => Answer {
             result: refusal(Refused { message, data, code: code.clone() }),
@@ -62,7 +69,7 @@ pub fn call(mut store: core.Store, caller: Caller, name: str, arguments: str) ->
     }
 }
 
-fn run_tool(mut store: core.Store, caller: Caller, name: str, arguments: str) -> mcp.Tool.Result
+fn run_tool(mut store: core.Store, caller: Caller, name: str, arguments: str, public: str) -> mcp.Tool.Result
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
     fails { Refused, core.Error }
 {
@@ -82,6 +89,8 @@ fn run_tool(mut store: core.Store, caller: Caller, name: str, arguments: str) ->
     let actor = core.Actor.Connection { id: caller.id, name: caller.name.clone() }
     match name {
         "memory_search" => search(mut store, args)?
+        "search" => app_search(mut store, args, public)?
+        "fetch" => app_fetch(mut store, args, public)?
         "memory_read" => read_memories(mut store, args)?
         "memory_create" => create(mut store, actor, args)?
         "memory_alter" => alter(mut store, actor, args)?

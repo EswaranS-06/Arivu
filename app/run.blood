@@ -41,6 +41,8 @@ fn serve(settings: Settings) -> u8
     try {
         let change = mcp_server(.Change)?
         let read_only = mcp_server(.ReadOnly)?
+        let app_change = mcp_server(.Change, true)?
+        let app_read_only = mcp_server(.ReadOnly, true)?
         let site = web.load_site(settings.site)?
         // Watch the signals before listening, so a stop sent during start-up is not lost.
         let signals = std.sys.Signals.open([.Int, .Term])?
@@ -70,7 +72,7 @@ fn serve(settings: Settings) -> u8
                 web.Jobs.off()
             }
         }
-        let hub = std.sync.Shared.new_mutex(new_hub(move store, move change, move read_only, web.Web.new(move site, settings.https, settings.hosts.clone(), move jobs)))
+        let hub = std.sync.Shared.new_mutex(new_hub(move store, move change, move read_only, move app_change, move app_read_only, web.Web.new(move site, settings.https, settings.hosts.clone(), move jobs, web.Apps.at(settings.public_url))))
         defer close_hub(move hub)
         std.sys.Stdio.eprintln("arivu $VERSION listening on http://${settings.bind_text}")
         run_server(listener, signals, hub)?

@@ -1,0 +1,165 @@
+/// Apps that sign in with the owner's password (OAuth). Each is an ordinary
+/// connection with short-lived tokens in place of a key. Only SHA-256
+/// fingerprints are stored, and turning the connection off deletes them.
+namespace core
+
+pub const ACCESS_SECONDS: i64 = 3600
+/// A refresh token that is not used for this long ends.
+const REFRESH_NS: i64 = 7776000000000000
+/// A used refresh token that comes again after this long is taken as stolen.
+/// Sooner, it is an app repeating a request whose answer it lost.
+pub const REUSE_GRACE_NS: i64 = 60000000000
+/// More names than this for one app and the owner should turn some off.
+pub const MAX_SAME_NAME: u64 = 50
+/// An app renews about once an hour. More often than this and it has to wait.
+pub const REFRESHES_PER_HOUR: i64 = 10
+const HOUR_NS: i64 = 3600000000000
+/// Used refresh tokens remembered for one connection.
+const SPENT_KEPT: i64 = 1000
+
+/// The fingerprints of a new pair of tokens.
+pub struct Pair { pub access: str, pub refresh: str }
+
+fn turn_off(mut db: bsqlite.Database, id: i64, now: i64) needs { std.sys.Fs } fails { Error } {
+    let _ = exec(mut db, "UPDATE connection SET off = ? WHERE id = ? AND off IS NULL", [int(now), int(id)])?
+    let _ = exec(mut db, "DELETE FROM oauth WHERE connection = ?", [int(id)])?
+    let _ = exec(mut db, "DELETE FROM oauth_spent WHERE connection = ?", [int(id)])?
+}
+
+fn turn_off_apps(mut db: bsqlite.Database, now: i64) needs { std.sys.Fs } fails { Error } {
+    let _ = exec(mut db, "UPDATE connection SET off = ? WHERE off IS NULL AND id IN (SELECT connection FROM oauth)", [int(now)])?
+    let _ = exec(mut db, "DELETE FROM oauth", [])?
+    let _ = exec(mut db, "DELETE FROM oauth_spent", [])?
+}
+
+/// Turns off the apps that can no longer renew, so their names are free again.
+fn drop_ended(mut db: bsqlite.Database, now: i64) needs { std.sys.Fs } fails { Error } {
+    let rows = query(mut db, "SELECT connection FROM oauth WHERE refresh_until <= ?", [int(now)])?
+    for r in 0..rows.len() { turn_off(mut db, col_int(rows, r, 0)?, now)? }
+}
+
+/// Whether one more app of this name can be added.
+pub fn Store.app_room(mut s: Store, name: str) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let wanted = clean_name(name)?
+    s.heal()?
+    let now = std.sys.Clock.wall().ns
+    in_transaction(mut s.db, "BEGIN IMMEDIATE") { mut db =>
+        drop_ended(mut db, now)?
+        match (try free_name(mut db, wanted)) {
+            .Ok(_) => true
+            .Err(e) => match e {
+                Error.NameTaken => false
+                _ => fail e
+            }
+        }
+    }?
+}
+
+/// A name no live connection has: `name`, then `name 2`, `name 3` and so on.
+fn free_name(mut db: bsqlite.Database, name: str) -> str needs { std.sys.Fs } fails { Error } {
+    for n in 1..MAX_SAME_NAME + 1 {
+        let tried = if n == 1 { name.clone() } else { "$name $n" }
+        let taken = scalar(mut db, "SELECT id FROM connection WHERE fold = ? AND off IS NULL", [txt(fold_title(tried))])?
+        if taken.is_none() { return tried }
+    }
+    fail Error.NameTaken
+}
+
+/// Adds the connection of an app the owner has just allowed, and returns its id.
+/// `approved` is the password record the owner was checked against; if the
+/// password has changed since, this fails with `OwnerOnly`.
+pub fn Store.app_add(mut s: Store, name: str, permission: Permission, client: str, resource: str, pair: Pair, approved: str = "") -> i64
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let wanted = clean_name(name)?
+    s.heal()?
+    let now = std.sys.Clock.wall().ns
+    in_transaction(mut s.db, "BEGIN IMMEDIATE") { mut db =>
+        if !approved.is_empty() && (stored_password(mut db)? ?? "") != approved { fail Error.OwnerOnly }
+        drop_ended(mut db, now)?
+        let stored = free_name(mut db, wanted)?
+        let _ = exec(
+            mut db,
+            "INSERT INTO connection (name, fold, fingerprint, permission, created) VALUES (?, ?, ?, ?, ?)",
+            [txt(stored), txt(fold_title(stored)), txt("oauth:${pair.refresh}"), txt(permission_name(permission)), int(now)],
+        )?
+        let id = db.last_insert_rowid()
+        let _ = exec(
+            mut db,
+            "INSERT INTO oauth (connection, client, resource, access, access_until, refresh, refresh_until) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [int(id), txt(client), txt(resource), txt(pair.access), int(now + ACCESS_SECONDS * 1000000000), txt(pair.refresh), int(now + REFRESH_NS)],
+        )?
+        id
+    }?
+}
+
+/// The live connection with this access token, made for this `resource`.
+pub fn Store.app_for(mut s: Store, access: str, resource: str) -> Option<Connection>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    s.heal()?
+    let now = std.sys.Clock.wall().ns
+    let sql = CONNECTION_COLUMNS.clone()
+    sql.push(" WHERE off IS NULL AND id = (SELECT connection FROM oauth WHERE access = ? AND resource = ? AND access_until > ?)")
+    let rows = query(mut s.db, sql, [txt(access), txt(resource), int(now)])?
+    if rows.is_empty() { return .None }
+    .Some(connection_at(rows, 0)?)
+}
+
+/// Exchanges a refresh token for a new pair; the old access and refresh tokens
+/// end. `.None` refuses. A spent token used again turns the connection off.
+pub fn Store.app_refresh(mut s: Store, refresh: str, client: str, resource: str, pair: Pair) -> Option<Permission>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    s.heal()?
+    let now = std.sys.Clock.wall().ns
+    in_transaction(mut s.db, "BEGIN IMMEDIATE") { mut db =>
+        let rows = query(
+            mut db,
+            "SELECT o.connection, c.permission FROM oauth o JOIN connection c ON c.id = o.connection WHERE o.refresh = ? AND o.client = ? AND o.resource = ? AND o.refresh_until > ? AND c.off IS NULL",
+            [txt(refresh), txt(client), txt(resource), int(now)],
+        )?
+        if rows.is_empty() {
+            let spent = query(mut db, "SELECT connection, spent FROM oauth_spent WHERE fingerprint = ?", [txt(refresh)])?
+            if !spent.is_empty() && now - col_int(spent, 0, 1)? > REUSE_GRACE_NS { turn_off(mut db, col_int(spent, 0, 0)?, now)? }
+            return .None
+        }
+        let id = col_int(rows, 0, 0)?
+        let permission = match col_str(rows, 0, 1)? {
+            "read" => Permission.ReadOnly
+            "change" => Permission.Change
+            _ => fail Error.Corrupt
+        }
+        // Each renewal leaves a row, so they are limited.
+        let lately = scalar(mut db, "SELECT count(*) FROM oauth_spent WHERE connection = ? AND spent > ?", [int(id), int(now - HOUR_NS)])? ?? 0
+        if lately >= REFRESHES_PER_HOUR { fail Error.Busy }
+        let _ = exec(mut db, "DELETE FROM oauth_spent WHERE connection = ? AND spent < ?", [int(id), int(now - REFRESH_NS)])?
+        let _ = exec(mut db, "DELETE FROM oauth_spent WHERE fingerprint IN (SELECT fingerprint FROM oauth_spent WHERE connection = ? ORDER BY spent DESC LIMIT 100 OFFSET ?)", [int(id), int(SPENT_KEPT - 1)])?
+        let _ = exec(mut db, "INSERT OR REPLACE INTO oauth_spent (fingerprint, connection, spent) VALUES (?, ?, ?)", [txt(refresh), int(id), int(now)])?
+        let _ = exec(
+            mut db,
+            "UPDATE oauth SET access = ?, access_until = ?, refresh = ?, refresh_until = ? WHERE connection = ?",
+            [txt(pair.access), int(now + ACCESS_SECONDS * 1000000000), txt(pair.refresh), int(now + REFRESH_NS), int(id)],
+        )?
+        .Some(permission)
+    }?
+}
+
+/// The key the ids of registered apps are signed with. `fresh` is kept if there
+/// is none yet.
+pub fn Store.app_signing_key(mut s: Store, fresh: str) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    s.heal()?
+    if stored_setting(mut s.db, "app_key")? is .Some(kept) { return kept }
+    let _ = exec(mut s.db, "INSERT OR IGNORE INTO setting (name, value) VALUES (?, ?)", [txt("app_key"), txt(fresh)])?
+    let .Some(kept) = stored_setting(mut s.db, "app_key")? else { fail Error.Corrupt }
+    kept
+}

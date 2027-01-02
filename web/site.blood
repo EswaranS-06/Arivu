@@ -64,7 +64,7 @@ fn missing_file() -> http.Response {
     secured(http.Response.status(404))
 }
 
-fn Site.serve(s: Site, path: str, req: http.Request) -> http.Response {
+fn Site.serve(s: Site, path: str, req: http.Request, alone: bool = true) -> http.Response {
     let wanted = if path == "/" { "/index.html" } else { path.clone() }
     let .Some(file) = s.files.get_view(wanted) else { return missing_file() }
     let accepts = req.header("accept-encoding") ?? ""
@@ -85,7 +85,7 @@ fn Site.serve(s: Site, path: str, req: http.Request) -> http.Response {
         let full = http.Response { status: 200, content_type: file.kind.clone(), headers: "", body: http.Body.Bytes(bytes) }
         if packed { full.with_added_header("Content-Encoding", "gzip") } else { full }
     }
-    secured(reply)
+    secured(reply, alone)
         .with_added_header("ETag", etag)
         .with_added_header("Cache-Control", "no-cache")
         .with_added_header("Vary", "Accept-Encoding")

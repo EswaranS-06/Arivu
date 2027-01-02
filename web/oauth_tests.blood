@@ -1,0 +1,158 @@
+/// One test for each rule of signing an app in that needs no server.
+namespace web
+
+const HERE: str = "https://memory.example.com"
+const BACK: str = "https://claude.ai/api/mcp/auth_callback"
+
+fn here() -> Apps {
+    match Apps.at(HERE) {
+        .Some(apps) => apps
+        .None => Apps { origin: "", host: "" }
+    }
+}
+
+fn a_client() -> str { client_id_for("key", ClientPayload { n: "Claude", r: [BACK.clone()], i: "x" }) }
+
+/// The words of a refusal and where it may be sent, or empty when accepted.
+fn outcome(query: str) -> (str, str) {
+    match (try check_request(here(), "key", query)) {
+        .Ok(_) => ("", "")
+        .Err(u) => {
+            let back = match u.back {
+                .Some(url) => url.clone()
+                .None => ""
+            }
+            (u.message.clone(), back)
+        }
+    }
+}
+
+fn request(redirect: str, extra: str) -> str {
+    let out = "client_id=${a_client()}&redirect_uri="
+    std.url.encode_component(mut out, redirect)
+    out.push(extra)
+    out
+}
+
+const GOOD: str = "&response_type=code&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&state=s%201"
+
+test "public address: https with no path, or signing in does not exist" {
+    assert (public_origin("https://Memory.Example.com/") ?? "") == HERE
+    assert (public_origin(" https://box.example:8443 ") ?? "") == "https://box.example:8443"
+    for bad in ["", "http://memory.example.com", "memory.example.com", "https://", "https://a.example/mcp", "https://a.example?x=1",
+        "https://a.example#x", "https://user@a.example", "https://a.example:0", "https://a.example:x", "https://a b", "https://a.example//"] {
+        assert public_origin(bad).is_none() && Apps.at(bad).is_none()
+    }
+}
+
+test "registration: only https return addresses, or http back to this computer" {
+    for good in [BACK, "https://chatgpt.com/connector/oauth/abc", "http://localhost:3118/callback", "http://127.0.0.1/callback", "http://[::1]:9/cb"] {
+        assert redirect_allowed(good)
+    }
+    let long = "https://a.example/"
+    for i in 0..300 { long.push("a") }
+    for bad in ["", "http://a.example/cb", "http://localhost.evil.example/cb", "http://localhost:x/cb", "https://user@a.example/cb",
+        "https://a.example/cb#x", "https://a.example/c d", "https://a.example\\@evil", "javascript:alert(1)", "myapp://cb", "https://", "https://a%2eb/cb", long.clone()] {
+        assert !redirect_allowed(bad)
+    }
+}
+
+test "registration: a name cannot hide or reorder the words around it" {
+    assert app_name("  Claude \u{202e}\u{200b}\n ") == "Claude"
+    assert app_name("\u{200b}") == "An app" && app_name("") == "An app"
+    let long = ""
+    for i in 0..100 { long.push("த") }
+    assert app_name(long).len() == 60 * 3
+}
+
+test "registration: a client id holds only what this server signed" {
+    let id = a_client()
+    let .Some(client) = client_of("key", id) else { assert false; return }
+    assert client.name == "Claude" && client.redirects.len() == 1 && client.redirects[0] == BACK
+    assert client_of("other key", id).is_none()
+    let parts = id.split(".")
+    let swapped = client_id_for("other key", ClientPayload { n: "Claude", r: ["https://evil.example/"], i: "x" }).split(".")
+    assert client_of("key", "${parts[0]}.${swapped[1]}.${parts[2]}").is_none()
+    for bad in ["", "arv1", "arv1..", "x.y.z", "${id}a"] { assert client_of("key", bad).is_none() }
+}
+
+test "permission page: an unknown app or return address is never sent anywhere" {
+    assert outcome(request(BACK, GOOD)) == ("", "")
+    for query in ["", "client_id=arv1.a.b", "client_id=${a_client()}", request("https://claude.ai/api/mcp/auth_callback/", GOOD),
+        request("https://evil.example/", GOOD), request(BACK, "$GOOD&state=again"), request(BACK, "$GOOD&redirect_uri=x")] {
+        let (message, back) = outcome(query)
+        assert !message.is_empty() && back.is_empty()
+    }
+}
+
+test "permission page: PKCE with S256, the right server and a code answer are required" {
+    let challenge = "&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+    for (extra, error) in [
+        ("&response_type=token$challenge&code_challenge_method=S256", "unsupported_response_type"),
+        ("&response_type=code", "invalid_request"),
+        ("&response_type=code$challenge", "invalid_request"),
+        ("&response_type=code$challenge&code_challenge_method=plain", "invalid_request"),
+        ("&response_type=code&code_challenge=short&code_challenge_method=S256", "invalid_request"),
+        ("$GOOD&resource=https%3A%2F%2Fother.example%2Fmcp", "invalid_target"),
+    ] {
+        let (message, back) = outcome(request(BACK, extra))
+        assert !message.is_empty() && back.starts_with("$BACK?error=$error")
+        assert back.ends_with("&iss=https%3A%2F%2Fmemory.example.com")
+    }
+    assert outcome(request(BACK, "$GOOD&resource=https%3A%2F%2Fmemory.example.com%2Fmcp")) == ("", "")
+}
+
+fn may_write(scope: str) -> bool {
+    match (try check_request(here(), "key", request(BACK, "$GOOD$scope"))) {
+        .Ok(asked) => asked.may_write
+        .Err(_) => false
+    }
+}
+
+test "permission page: an app that asks to read only is not offered writing" {
+    assert may_write("") && may_write("&scope=memory%3Aread+memory%3Awrite") && may_write("&scope=other")
+    assert !may_write("&scope=memory%3Aread")
+}
+
+test "the answer keeps the app's own query and state, and names the issuer" {
+    let url = answer_url(here(), "https://a.example/cb?x=1", "code", "c&d", .Some("s 1"))
+    assert url == "https://a.example/cb?x=1&code=c%26d&state=s%201&iss=https%3A%2F%2Fmemory.example.com"
+}
+
+fn code(fingerprint: str, expires_ns: u64) -> Code {
+    Code { fingerprint: fingerprint.clone(), client: "", redirect: "", challenge: "", name: "", write: false, expires_ns, connection: .None, approved: "" }
+}
+
+test "codes: taken once, gone when run out, and few are kept" {
+    let codes = Codes {}
+    codes.keep(code("a", 100), 10)
+    assert codes.take("a", 100).is_none()
+    codes.keep(code("a", 100), 10)
+    assert codes.take("b", 10).is_none()
+    assert codes.take("a", 99).is_some()
+    assert codes.take("a", 99).is_none()
+    for i in 0..100 { codes.keep(code("c$i", 100), 10) }
+    assert codes.list.len() == MAX_CODES
+    assert codes.take("c0", 10).is_none() && codes.take("c99", 10).is_some()
+}
+
+test "the public name serves only what signing in needs" {
+    for path in ["/oauth/authorize", "/oauth/token", "/.well-known/oauth-authorization-server", "/api/oauth/ask", "/api/login/connect", "/connect.js"] {
+        assert is_public_path(path)
+    }
+    for path in ["/", "/index.html", "/app.js", "/api/login", "/api/session", "/api/memories", "/api/connections", "/api/oauth"] {
+        assert !is_public_path(path)
+    }
+}
+
+test "guessing on the public name does not make the owner wait elsewhere" {
+    let g = Guards {}
+    let now: u64 = 1000000000000
+    for i in 0..20 {
+        let guard = g.of(.None, true)
+        guard.failed(now)
+        g.keep(.None, guard, true)
+    }
+    assert g.of(.None, true).wait(now).is_some()
+    assert g.of(.None).wait(now).is_none()
+}

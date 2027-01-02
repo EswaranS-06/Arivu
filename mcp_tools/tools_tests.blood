@@ -593,3 +593,34 @@ test "tools: a failed read does not speak of an unconfirmed change" {
     let write = explain(.Database { cause: .Busy })
     assert write.message.contains("not confirmed")
 }
+
+test "apps: search and fetch give ids, titles and links, and change nothing" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer drop_dir(dir)
+        let s = core.open(dir)?
+        defer core.close(move s)
+        let _ = works(mut s, "memory_create", r#"{"title":"Kettle","text":"Boils water."}"#)
+        let caller = Caller { id: 4, name: "ChatGPT", permission: .ReadOnly, public: "https://m.example" }
+        let found = call(mut s, caller, "search", r#"{"query":"boils"}"#)
+        assert !found.result.is_error()
+        let .Some(hits) = found.result.structured else { assert false; return }
+        assert hits.as_str() == r#"{"results":[{"id":"1","title":"Kettle","url":"https://m.example/#/memory/1"}]}"#
+        let one = Caller { id: 4, name: "ChatGPT", permission: .ReadOnly, public: "https://m.example" }
+        let got = call(mut s, one, "fetch", r#"{"id":"1"}"#)
+        let .Some(document) = got.result.structured else { assert false; return }
+        assert document.as_str() == r#"{"id":"1","title":"Kettle","text":"Boils water.","url":"https://m.example/#/memory/1"}"#
+        for args in [r#"{"id":"2"}"#, r#"{"id":"x"}"#, r#"{"id":1}"#, r#"{}"#] {
+            assert ask(mut s, reader(), "fetch", args).failed
+        }
+        let _ = works(mut s, "memory_remove", r#"{"id":1,"version":1}"#)
+        assert ask(mut s, reader(), "fetch", r#"{"id":"1"}"#).failed
+    }
+}
+
+test "apps: only an app that signed in is shown search and fetch" {
+    let plain = catalog(.Change)?
+    let app = catalog(.Change, true)?
+    let app_reader = catalog(.ReadOnly, true)?
+    assert plain.tools().len() == 10 && app.tools().len() == 12 && app_reader.tools().len() == 12
+}

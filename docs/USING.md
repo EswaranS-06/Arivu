@@ -86,6 +86,10 @@ No AI can delete anything for good. Only you can, on [the website](WEBSITE.md), 
 
 Arivu tells your AIs to remove only when you ask, or when two memories are merged. An AI can still make a mistake. That is why Trash and undo exist.
 
+## Backups
+
+With the [service installed](INSTALL.md#keep-it-running), Arivu backs up every night and keeps the newest 14 days. [Backup and restore](BACKUP.md) shows how to get one back.
+
 ## Two AIs at the same time
 
 Two apps can use Arivu at once. If both change the same memory, the second one is stopped and gets the new text, so that it can try again with both changes in mind. The only change it may make without looking first is to add text at the end, or a link.

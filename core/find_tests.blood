@@ -123,7 +123,7 @@ fn old_file(dir: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails 
     let _ = add(mut s, "Old one", "saved before the index")?
     let gone = add(mut s, "Old gone", "in Trash")?
     let _ = s.remove(ME, at(gone))?
-    for sql in ["DROP TABLE passage_words", "DROP TABLE passage", "DROP TABLE pending", "DELETE FROM setting WHERE name = 'index_stamp'", "PRAGMA user_version = 3"] {
+    for sql in ["DROP TABLE passage_words", "DROP TABLE passage", "DROP TABLE pending", "DROP TABLE oauth", "DROP TABLE oauth_spent", "DELETE FROM setting WHERE name = 'index_stamp'", "PRAGMA user_version = 3"] {
         run(mut s.db, sql)?
     }
 }

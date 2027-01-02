@@ -54,7 +54,7 @@ An error is `{"error":{"code":"...","message":"Plain words"}}` with a matching H
 | `GET /api/trash?offset=0` | | `{"items":[{"id","title","trashed"}],"more","total"}` |
 | `POST /api/trash/empty` | | `{"count":2}` |
 | `GET /api/graph` | | `{"nodes":[{"id","title"}],"edges":[[1,2]]}`. Live memories only |
-| `GET /api/connections` | | `{"items":[{"id","name","read_only","created","used":null,"off":null}]}` |
+| `GET /api/connections` | | `{"items":[{"id","name","read_only","created","used":null,"off":null,"app":false}],"public_url":null}`. `app`: signed in with the password, not a key. `public_url` is `ARIVU_PUBLIC_URL` when set |
 | `POST /api/connections` | `{"name","read_only"}` | `{"id","name","key"}`. The key is given only here |
 | `POST /api/connections/ID/off` | | `{"ok":true}` |
 
@@ -67,6 +67,26 @@ An error is `{"error":{"code":"...","message":"Plain words"}}` with a matching H
 | `GET /api/graph?suggested=1` | | As `GET /api/graph`, plus `"suggested":[[1,2]]`: pairs that might be related and are not linked. At most 2 for each memory |
 
 `GET /api/memories?q=` now also finds by meaning. A `snippet` is the passage that matched best.
+
+## Apps that sign in (OAuth)
+
+Only when `ARIVU_PUBLIC_URL` (an `https` address with no path) is set. Without it none of these addresses exist and nothing else changes. Code: `web/oauth.blood`, `core/oauth.blood`; checks: `tests/web/run_oauth.py`.
+
+The public name serves only these, `/mcp`, `/healthz` and the permission page's files (`connect.html`, `connect.js`, `ui.js`, `style.css`, `pages.css`, `font.woff2`, `icons.svg`), unless it is also listed in `ARIVU_HOST`.
+
+| Request | What |
+|---|---|
+| `GET /.well-known/oauth-protected-resource[/mcp]` | Resource `PUBLIC_URL/mcp`, its authorization server `PUBLIC_URL` |
+| `GET /.well-known/oauth-authorization-server` | Issuer, endpoints, PKCE `S256` only, public clients only |
+| `POST /oauth/register` | Dynamic client registration. Nothing is stored: the client id holds the name and return addresses, signed |
+| `GET /oauth/authorize` | The permission page, `connect.html` |
+| `POST /oauth/token` | `authorization_code` and `refresh_token`, form encoded |
+| `POST /api/oauth/ask` `{"request"}` | `request` is the query of the permission page. `{"app","host","known","local","may_write"}`, or 400 `bad_app`, sometimes with `"back"`: where to tell the app |
+| `POST /api/login/connect` `{"request","password","access":"read"\|"write"}` or `{"request","deny":true}` | `{"redirect"}`. Wrong password and waiting as for `/api/login`; strangers on the public name are counted apart |
+
+Codes work once, for 2 minutes. A code used twice turns its connection off. Access tokens last 1 hour. A refresh token works once and ends after 90 days unused; used again more than a minute later, it turns the connection off. Tokens are stored only as SHA-256. Apps that signed in also see the tools `search` and `fetch`. A new website password turns every such connection off. A connection renews at most 10 times an hour (429). At most 50 live connections share a name; ones that can no longer renew are turned off first, then `connect` answers 409 `too_many_apps`.
+
+A request with `Cf-Connecting-Ip` counts as sent to the public name. `/mcp` accepts the `Origin` values `https://claude.ai`, `https://chatgpt.com` and the public URL (a token or key is still needed, and no CORS headers are sent); every other `Origin` is 403.
 
 ## AI provider (branch `arivu-api`)
 

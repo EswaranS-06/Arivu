@@ -31,3 +31,17 @@ pub fn bearer_key(header: str) -> Option<str> {
     if !key.starts_with(KEY_PREFIX) { return .None }
     .Some(key)
 }
+
+/// The tokens of an app that signed in: short lived, and the one that renews it.
+pub const ACCESS_PREFIX: str = "arva_"
+pub const REFRESH_PREFIX: str = "arvr_"
+
+/// The access token in an `Authorization: Bearer` value, if it has the shape of one.
+pub fn bearer_access(header: str) -> Option<str> {
+    if header.len() != ACCESS_PREFIX.len() + 43 + 7 || !std.text.ascii_lower_str(header).starts_with("bearer ") {
+        return .None
+    }
+    let token = header[7..header.len()].clone()
+    if !token.starts_with(ACCESS_PREFIX) { return .None }
+    .Some(token)
+}

@@ -16,7 +16,7 @@ fn web_hub(dir: str, https: bool) -> std.sync.Shared<std.sync.Mutex<Hub>>
         first.password_set(record)?
     }
     let store = core.open(dir)?
-    std.sync.Shared.new_mutex(new_hub(move store, move change, move read_only, web.Web.new(web.Site.empty(), https, ["arivu.test"])))
+    std.sync.Shared.new_mutex(new_hub(move store, move change, move read_only, mcp_server(.Change, true)?, mcp_server(.ReadOnly, true)?, web.Web.new(web.Site.empty(), https, ["arivu.test"])))
 }
 
 /// A change as Arivu's own page sends it.

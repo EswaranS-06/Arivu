@@ -52,7 +52,16 @@ fn migrations() -> Vec<Vec<str>> {
         "CREATE TABLE pending (id INTEGER PRIMARY KEY)",
         "CREATE VIRTUAL TABLE passage_words USING fts5 (title, body, content = '', contentless_delete = 1, tokenize = 'porter unicode61')",
     ]
-    [move first, move second, move third, move fourth]
+    // Apps that sign in (OAuth). Only fingerprints of their tokens are kept, and
+    // `oauth_spent` remembers used refresh tokens to notice a stolen one.
+    let fifth: Vec<str> = [
+        "CREATE TABLE oauth (connection INTEGER PRIMARY KEY, client TEXT NOT NULL, resource TEXT NOT NULL, access TEXT NOT NULL, access_until INTEGER NOT NULL, refresh TEXT NOT NULL, refresh_until INTEGER NOT NULL)",
+        "CREATE UNIQUE INDEX oauth_access ON oauth (access)",
+        "CREATE UNIQUE INDEX oauth_refresh ON oauth (refresh)",
+        "CREATE TABLE oauth_spent (fingerprint TEXT PRIMARY KEY, connection INTEGER NOT NULL, spent INTEGER NOT NULL)",
+        "CREATE INDEX oauth_spent_connection ON oauth_spent (connection)",
+    ]
+    [move first, move second, move third, move fourth, move fifth]
 }
 
 fn schema_version(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { Error } {
@@ -151,9 +160,9 @@ fn connect(path: str, wait_ms: u64 = 1000) -> bsqlite.Database needs { std.sys.F
 /// Refuses a file that is not empty and not one of Arivu's.
 fn require_ours(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Error } {
     let at = checked_version(mut db, migrations().len().to_i64())?
-    let tables = scalar(mut db, "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name IN ('memory', 'version', 'link', 'change', 'connection', 'setting', 'session', 'passage', 'pending')", [])? ?? 0
+    let tables = scalar(mut db, "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name IN ('memory', 'version', 'link', 'change', 'connection', 'setting', 'session', 'passage', 'pending', 'oauth', 'oauth_spent')", [])? ?? 0
     let others = scalar(mut db, "SELECT count(*) FROM sqlite_schema", [])? ?? 0
-    if (at == 0 && others != 0) || (at > 0 && tables != (if at == 1 { 4 } else if at == 2 { 5 } else if at == 3 { 7 } else { 9 })) { fail Error.NotArivu }
+    if (at == 0 && others != 0) || (at > 0 && tables != (if at == 1 { 4 } else if at == 2 { 5 } else if at == 3 { 7 } else if at == 4 { 9 } else { 11 })) { fail Error.NotArivu }
 }
 
 fn busy_wait(wait_ms: u64) -> std.time.Duration {

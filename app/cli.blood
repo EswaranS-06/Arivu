@@ -201,7 +201,7 @@ fn set_password(state: str) -> u8
         let store = core.open_waiting(state, KEY_WAIT_MS)?
         defer core.close(move store)
         store.password_set(record)?
-        std.sys.Stdio.eprintln("The password is set. Every signed-in browser has been signed out.")
+        std.sys.Stdio.eprintln("The password is set. Every signed-in browser has been signed out, and every app that signed in has been turned off. Keys still work.")
         0u8
     } catch {
         BadCommand { message } => {

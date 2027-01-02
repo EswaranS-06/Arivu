@@ -17,12 +17,12 @@ Put the right name in place of `SERVER`:
 | On the same computer as Arivu | `127.0.0.1` |
 | On another computer | The private address of the Arivu computer. First do [Use it from other computers](INSTALL.md#use-it-from-other-computers) |
 
-Arivu uses plain `http`, not `https`. Use it only on your own computer or private network, and never open port 9010 to the internet.
+Arivu itself uses plain `http`. Never open port 9010 to the internet. Apps on the web reach it through [a tunnel with `https`](TUNNEL.md).
 
 **On this page**
 
 1. [Make a key](#1-make-a-key)
-2. Set up your app: [Claude Code](#claude-code), [Claude Desktop](#claude-desktop), [Codex](#codex-cli), [OpenCode](#opencode), [Antigravity](#antigravity-google), [VS Code](#vs-code), [Cursor](#cursor), [another app](#another-app)
+2. Set up your app: [Claude Code](#claude-code), [Claude Desktop](#claude-desktop), [Codex](#codex-cli), [OpenCode](#opencode), [Claude web](#claude-on-the-web-or-the-phone), [ChatGPT](#chatgpt), [Gemini](#gemini-app), [Grok](#grok), [Antigravity](#antigravity-google), [VS Code](#vs-code), [Cursor](#cursor), [another app](#another-app)
 3. [Apps that only start local programs](#3-apps-that-only-start-local-programs)
 4. [If it does not work](#4-if-it-does-not-work)
 
@@ -151,7 +151,64 @@ Checked: the helper works with Arivu on Linux. Claude Desktop itself is not test
 
 ### Claude on the web or the phone
 
-Not possible yet. The website reaches your server from Anthropic's computers, and they cannot enter your private network. This comes with the web chatbot stage of the [plan](PLAN.md).
+Needs a public `https` address: do [TUNNEL.md](TUNNEL.md) first. No key is used. Claude opens a page of Arivu where you type your website password.
+
+1. On claude.ai, open <https://claude.ai/customize/connectors>.
+2. Select **Add**, then **Add custom connector**.
+3. Enter `https://memory.example.com/mcp` (your own name), then **Continue**.
+4. Keep the sign-in choice Claude detects: OAuth, with automatic registration. Select **Add**.
+5. Select **Connect**. On Arivu's page, check the app and address, choose what it may do (read only is preselected; pick read and change if it should save), type your password, and select **Allow**.
+
+On Team and Enterprise plans an Owner adds the connector. The Free plan allows one custom connector. A connector added on the web also works in the Claude desktop and phone apps.
+
+Arivu is tested against the documented steps, but **not yet with the real Claude**.
+
+Checked: <https://claude.com/docs/connectors/custom/remote-mcp> and <https://claude.com/docs/connectors/building/authentication>
+
+### ChatGPT
+
+Needs a public `https` address: do [TUNNEL.md](TUNNEL.md) first.
+
+**Check your plan first.** OpenAI's help page says custom MCP servers are for ChatGPT Business and Enterprise or Edu, on the web only, and in Business and Enterprise only admins and owners add them. Plus and Pro are not listed there.
+
+1. Open <https://chatgpt.com/plugins>, select **+**, then **Add custom MCP server**.
+2. Give it a name, and under Connection enter `https://memory.example.com/mcp`.
+3. Choose OAuth as the authentication, with dynamic client registration if it asks how.
+4. Accept the warning and select **Create as a plugin**.
+5. Install the plugin. On Arivu's page, choose what it may do and type your password.
+
+For deep research and company knowledge, Arivu gives ChatGPT the two tools it asks for, `search` and `fetch`. The links in their results open only if the public name also serves the website (see [TUNNEL.md](TUNNEL.md)).
+
+**Not yet tried with the real ChatGPT.**
+
+Checked: <https://help.openai.com/en/articles/12584461-developer-mode-and-mcp-apps-in-chatgpt>, <https://developers.openai.com/plugins/deploy/connect-chatgpt> and <https://developers.openai.com/api/docs/mcp>
+
+### Gemini app
+
+Google's help page says custom apps are only for people **18 or over, in the US**, with a personal Google account, History kept on, and the app in English. Outside that, it is **not supported**.
+
+1. On gemini.google.com on a computer, open **Settings**, then **Connected Apps** (under **Personal Intelligence** if you do not see it).
+2. Under **Custom apps**, add one with `https://memory.example.com/mcp`.
+3. Select **Next** and follow the steps. Arivu supports the automatic registration Google describes.
+
+**Not tried.** Which return address Gemini uses is not documented, so Arivu's permission page will say it does not know the address. Check that you started it yourself.
+
+Checked: <https://support.google.com/gemini/answer/17209137>
+
+### Grok
+
+1. Open <https://grok.com/connectors>, select **New Connector**, then **Custom**.
+2. Enter `https://memory.example.com/mcp` and complete the sign-in.
+
+On Grok Business and Enterprise a team admin may have to add the connector first.
+
+**Not confirmed:** Grok's page does not say which kind of sign-in it uses, so it may or may not work with Arivu. **Not tried.**
+
+Checked: <https://docs.grok.com/grok/connectors>
+
+### Other web chatbots
+
+Not checked. An app that follows the MCP sign-in rules, with PKCE and dynamic client registration, should work with the public address. Arivu does not offer Client ID Metadata Documents.
 
 ### Codex CLI
 
@@ -261,7 +318,7 @@ Look in the app's settings for "MCP servers", "connectors" or "tools", and fill 
 | Header name | `Authorization` |
 | Header value | `Bearer YOUR_KEY` |
 
-If it can only start a program, use [the next section](#3-apps-that-only-start-local-programs). If it offers only a login (OAuth), it cannot use Arivu yet.
+If it can only start a program, use [the next section](#3-apps-that-only-start-local-programs). If it offers only a login (OAuth), it needs [a public address](TUNNEL.md).
 
 ---
 

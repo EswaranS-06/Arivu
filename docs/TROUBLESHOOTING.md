@@ -20,7 +20,9 @@ It should answer `{"ok":true,"version":"0.1.0"}`. If you started Arivu on anothe
 | `Illegal instruction` | The processor is too old for Blood | Use a computer from about 2013 or later |
 | The build stops with `Killed` | The computer ran out of memory | Close other programs, and try again. The build needs about 2 GB |
 | `cannot serve on 127.0.0.1:9010` | Another program uses the port, or Arivu is already running | Check with `curl` as above. If it is not Arivu, [change the port](INSTALL.md#change-the-port-or-the-folder) |
-| `cannot serve on` another address | This computer does not have that address | Check the address. For Tailscale, check that it is connected |
+| `cannot serve on` another address | This computer does not have that address | Check the address. For Tailscale, check that it is connected. The service tries again by itself every 5 seconds |
+| Arivu does not come back after a reboot | The service is not installed, or "linger" is off | See [Keep it running](INSTALL.md#keep-it-running) |
+| `arivu backup failed` | The message says why, such as a full disk | Fix it, then [make a backup now](BACKUP.md#make-a-backup-now). Older backups are kept |
 | `cannot open the memory file ...: not_private` | Other users of the computer could read your memories | `chmod 600 state/arivu.db*` |
 | `cannot open the memory file ...: newer_schema` | The file was used by a newer Arivu | [Update Arivu](INSTALL.md#update) |
 | `cannot open the memory file ...: not_arivu` | The file is something else, or it is damaged | Check `ARIVU_STATE`, or [restore a backup](BACKUP.md#restore-a-backup) |
@@ -52,11 +54,13 @@ It should answer `{"ok":true,"version":"0.1.0"}`. If you started Arivu on anothe
 
 ## Still stuck?
 
-If Arivu runs in the background, its messages are in `state/server.log`:
+Read Arivu's last messages. With the [service](INSTALL.md#keep-it-running):
 
 ```bash
-tail -n 30 ~/arivu/state/server.log
+journalctl --user -u arivu -n 30
 ```
+
+If you started it with `nohup` into a file, read that file instead.
 
 They hold no memories and no keys.
 

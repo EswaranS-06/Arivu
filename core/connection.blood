@@ -19,6 +19,8 @@ pub struct Connection {
     pub created: i64,
     pub used: Option<i64>,
     pub off: Option<i64>,
+    /// An app that signed in with the owner's password, not one with a key.
+    pub app: bool = false,
 }
 
 fn clean_name(raw: str) -> str fails { Error } {
@@ -44,7 +46,7 @@ fn permission_name(permission: Permission) -> str {
     }
 }
 
-const CONNECTION_COLUMNS: str = "SELECT id, name, permission, created, used, off FROM connection"
+const CONNECTION_COLUMNS: str = "SELECT id, name, permission, created, used, off, substr(fingerprint, 1, 6) = 'oauth:' FROM connection"
 
 fn connection_at(rows: bsqlite.RowSet, row: u64) -> Connection fails { Error } {
     let permission = match col_str(rows, row, 2)? {
@@ -59,6 +61,7 @@ fn connection_at(rows: bsqlite.RowSet, row: u64) -> Connection fails { Error } {
         created: col_int(rows, row, 3)?,
         used: col_opt_int(rows, row, 4)?,
         off: col_opt_int(rows, row, 5)?,
+        app: col_int(rows, row, 6)? != 0,
     }
 }
 
@@ -121,7 +124,7 @@ pub fn Store.connection_off(mut s: Store, id: i64)
     in_transaction(mut s.db, "BEGIN IMMEDIATE") { mut db =>
         let found = scalar(mut db, "SELECT id FROM connection WHERE id = ?", [int(id)])?
         if found.is_none() { fail Error.NotFound { id } }
-        let _ = exec(mut db, "UPDATE connection SET off = ? WHERE id = ? AND off IS NULL", [int(now), int(id)])?
+        turn_off(mut db, id, now)?
     }?
 }
 

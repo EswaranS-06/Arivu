@@ -60,41 +60,74 @@ fn session_state(mut store: core.Store, req: http.Request) -> http.Response
 
 fn wrong_password(message: str) -> http.Response { refuse(401, "wrong_password", message) }
 
+/// The outcome of one password try.
+enum Tried {
+    /// `browser` is the caller's known browser id, if it has one.
+    Right { browser: Option<str>, record: str },
+    Refused { reply: http.Response },
+}
+
+/// Checks the owner's password with the wait after wrong tries. Strangers on the
+/// public name have a count of their own, so that their guessing cannot keep the
+/// owner out at a private address.
+fn Web.try_password(mut w: Web, mut store: core.Store, req: http.Request, password: str) -> Tried
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { core.Error }
+{
+    let browser = known_browser(mut store, req)?
+    let public = w.is_public(req)
+    let guard = w.guards.of(browser, public)
+    // Before hashing, so that guessing cannot keep the one thread busy.
+    if guard.wait(std.sys.Clock.now()) is .Some(seconds) {
+        let error = body_of("wait", "Too many tries. Wait $seconds seconds.")
+        let reply = json_text(429, std.json.encode(WaitFailure { error, seconds })).with_added_header("Retry-After", "$seconds")
+        return .Refused { reply }
+    }
+    let .Some(record) = store.password_record()? else {
+        return .Refused { reply: wrong_password("No password is set yet. On the server, run: arivu password") }
+    }
+    if !verify_password(password, record) {
+        guard.failed(std.sys.Clock.now())
+        w.guards.keep(browser, guard, public)
+        let known = browser.is_some()
+        std.sys.Stdio.eprintln("event=login_refused known_browser=$known failures=${guard.failures}")
+        return .Refused { reply: wrong_password("That password is not right.") }
+    }
+    w.guards.keep(browser, Guard {}, public)
+    .Right { browser, record }
+}
+
+/// The cookie that marks this browser as one that has known the password.
+fn Web.browser_cookie(w: Web, mut store: core.Store, req: http.Request, browser: Option<str>) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { core.Error, std.os.Errno }
+{
+    let key = store.browser_key_keep(random_text(32)?)?
+    let id = match browser {
+        .Some(kept) => kept.clone()
+        .None => random_text(16)?
+    }
+    let secure = w.https || w.is_public(req)
+    cookie_for(BROWSER_COOKIE, "/api/login", browser_value(key, id), COOKIE_SECONDS, secure)
+}
+
 fn Web.login(mut w: Web, mut store: core.Store, req: http.Request) -> http.Response
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
     fails { core.Error, Bad }
 {
     let doc = object_of(req, ["password"])?
     let password = need_text(doc, "password")?
-    let browser = known_browser(mut store, req)?
-    let guard = w.guards.of(browser)
-    // Before hashing, so that guessing cannot keep the one thread busy.
-    if guard.wait(std.sys.Clock.now()) is .Some(seconds) {
-        let error = body_of("wait", "Too many tries. Wait $seconds seconds.")
-        return json_text(429, std.json.encode(WaitFailure { error, seconds })).with_added_header("Retry-After", "$seconds")
+    let (browser, record) = match w.try_password(mut store, req, password)? {
+        .Right { browser, record } => (browser, record)
+        .Refused { reply } => return reply
     }
-    let .Some(record) = store.password_record()? else {
-        return wrong_password("No password is set yet. On the server, run: arivu password")
-    }
-    if !verify_password(password, record) {
-        guard.failed(std.sys.Clock.now())
-        w.guards.keep(browser, guard)
-        let known = browser.is_some()
-        std.sys.Stdio.eprintln("event=login_refused known_browser=$known failures=${guard.failures}")
-        return wrong_password("That password is not right.")
-    }
-    w.guards.keep(browser, Guard {})
+    let secure = w.https || w.is_public(req)
     try {
         let token = random_text(32)?
         if !store.session_add(auth.fingerprint(token), record)? { return wrong_password("The password has just changed. Try again.") }
-        let key = store.browser_key_keep(random_text(32)?)?
-        let id = match browser {
-            .Some(kept) => kept.clone()
-            .None => random_text(16)?
-        }
         done()
-            .with_added_header("Set-Cookie", cookie(token, COOKIE_SECONDS, w.https))
-            .with_added_header("Set-Cookie", cookie_for(BROWSER_COOKIE, "/api/login", browser_value(key, id), COOKIE_SECONDS, w.https))
+            .with_added_header("Set-Cookie", cookie(token, COOKIE_SECONDS, secure))
+            .with_added_header("Set-Cookie", w.browser_cookie(mut store, req, browser)?)
     } catch {
         std.os.Errno { .. } => refuse(500, "no_random", "Arivu could not sign you in. Try again.")
         e => fail e
@@ -107,5 +140,5 @@ fn Web.logout(mut w: Web, mut store: core.Store, req: http.Request) -> http.Resp
 {
     let _ = object_of(req, [])?
     if token_of(req) is .Some(token) { store.session_remove(auth.fingerprint(token))? }
-    done().with_added_header("Set-Cookie", cookie("", 0, w.https))
+    done().with_added_header("Set-Cookie", cookie("", 0, w.https || w.is_public(req)))
 }

@@ -1,0 +1,58 @@
+/// `search` and `fetch`, in the shapes ChatGPT's deep research and company
+/// knowledge expect (developers.openai.com/api/docs/mcp). Only apps that signed
+/// in are shown them.
+namespace mcp_tools
+
+const APP_RESULTS: u64 = 10
+/// About what `memory_read` gives at once.
+const FETCH_BYTES: u64 = 100000
+
+@derive(std.Json)
+struct Hit { id: str, title: str, url: str }
+
+@derive(std.Json)
+struct Hits { results: Vec<Hit> }
+
+@derive(std.Json)
+struct Document { id: str, title: str, text: str, url: str }
+
+fn link_to(public: str, id: i64) -> str { "$public/#/memory/$id" }
+
+fn structured<T: std.Json>(value: T) -> mcp.Tool.Result fails { Refused } {
+    let made = try mcp.Tool.Result.structured<T>(value)
+    match move made {
+        .Ok(result) => result
+        .Err(_) => fail refuse("Arivu could not write the answer.")
+    }
+}
+
+fn app_search(mut store: core.Store, args: std.json.DocNode, public: str) -> mcp.Tool.Result
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Refused, core.Error }
+{
+    only(args, ["query"], "search")?
+    let wanted = need_str(args, "query")?
+    if wanted.len() > MAX_QUERY_BYTES { fail refuse("\"query\" is too long. Use a few words.") }
+    let found = store.search(wanted, APP_RESULTS, core.SNIPPET_CHARS)?
+    let results: Vec<Hit> = []
+    for i in 0..found.hits.len() {
+        let id = found.hits[i].id
+        results.push(Hit { id: "$id", title: found.hits[i].title.clone(), url: link_to(public, id) })
+    }
+    structured<Hits>(Hits { results })?
+}
+
+fn app_fetch(mut store: core.Store, args: std.json.DocNode, public: str) -> mcp.Tool.Result
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Refused, core.Error }
+{
+    only(args, ["id"], "fetch")?
+    let text = need_str(args, "id")?
+    let id = std.num.parse_i64(text) ?? 0
+    if id < 1 { fail refuse("\"id\" must be an id given by search.") }
+    let memory = store.read(id)?
+    if memory.trashed.is_some() { fail refuse("That memory is in Trash.") }
+    let body = cut(memory.text, FETCH_BYTES)
+    if body.len() < memory.text.len() { body.push("\n\n(Cut here. Use memory_read with \"from\" for the rest.)") }
+    structured<Document>(Document { id: "$id", title: memory.title.clone(), text: body, url: link_to(public, id) })?
+}
