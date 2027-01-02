@@ -1,6 +1,6 @@
 // Sign in with the password.
 import { get, post } from '../api.js';
-import { h, copyText } from '../ui.js';
+import { h, copyText, logo } from '../ui.js';
 
 export async function show(root, { passwordSet, done }) {
   let timer;
@@ -69,6 +69,7 @@ export async function show(root, { passwordSet, done }) {
     }
 
     root.replaceChildren(h('form', { class: 'signin', onsubmit: submit },
+      logo(),
       h('h1', {}, 'Sign in to Arivu'),
       h('label', { class: 'field', for: 'password' }, 'Password', password),
       said, button));

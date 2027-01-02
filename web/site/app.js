@@ -1,6 +1,6 @@
 // Start, sign-in state, side bar, routes and keyboard keys.
 import { get, post } from './api.js';
-import { h, icon, toast, confirmBox, notice, moreButton } from './ui.js';
+import { h, icon, toast, confirmBox, notice, moreButton, logo } from './ui.js';
 
 const side = document.querySelector('.side');
 const main = document.getElementById('main');
@@ -43,7 +43,7 @@ async function search() {
 
 function buildSide() {
   side.replaceChildren(
-    h('div', { class: 'brand' }, h('b', {}, 'Arivu'),
+    h('div', { class: 'brand' }, logo(),
       h('button', { class: 'ib', 'aria-label': 'Switch light or dark', title: 'Switch light or dark', onclick: switchTheme }, icon('theme'))),
     h('button', { class: 'row only-wide', onclick: search }, icon('search'), 'Search', h('kbd', {}, mac ? 'Cmd K' : 'Ctrl K')),
     link('#/new', 'new', 'New memory', 'plus', h('kbd', {}, 'Alt N')),

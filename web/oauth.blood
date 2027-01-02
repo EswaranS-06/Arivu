@@ -150,7 +150,7 @@ fn is_oauth_path(path: str) -> bool {
 fn is_public_path(path: str) -> bool {
     if is_oauth_path(path) { return true }
     match unversioned(path) {
-        "/api/oauth/ask" | "/api/login/connect" | "/api/login/continue" | "/connect.js" | "/guide.js" | "/guides.js" | "/ui.js" | "/style.css" | "/pages.css" | "/font.woff2" | "/icons.svg" => true
+        "/api/oauth/ask" | "/api/login/connect" | "/api/login/continue" | "/connect.js" | "/guide.js" | "/guides.js" | "/ui.js" | "/style.css" | "/pages.css" | "/font.woff2" | "/icons.svg" | "/favicon.svg" => true
         _ => false
     }
 }

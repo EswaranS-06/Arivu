@@ -407,3 +407,7 @@ The server side of `docs/WEB.md` is done and `./check.sh` passes (135 Blood test
 - `std.json.Doc` views the bytes it parsed: return it with `from { req }`, not from a temporary.
 - `http.call` runs only `handle`; use `http.call_gated` to run `check_head` too. A route pattern `/api/*rest` catches the rest of a path.
 - `std.sys.Stdio.read_all_bytes(max)` reads piped input; `std.sys.Tty.prompt_no_echo` refuses anything that is not a terminal.
+
+## Logo (2 January 2027)
+
+The owner chose "Apex with cursor". `site/logo.svg`, `site/logo-dark.svg` and `web/site/favicon.svg`; in the app it is the `logo` symbol in `web/site/icons.svg`, coloured by `.logo` in `style.css`. `./check.sh` passes; checked in Firefox. Published to GitHub and the live server.

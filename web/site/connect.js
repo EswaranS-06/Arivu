@@ -1,6 +1,6 @@
 // The permission page: an app (Claude, ChatGPT) asks to use Arivu. Everything the
 // app sent is untrusted, so it is only ever shown as text. See docs/WEB.md.
-import { h } from './ui.js';
+import { h, logo } from './ui.js';
 import { guideTabs, guideFor } from './guide.js';
 
 const main = document.getElementById('main');
@@ -127,6 +127,7 @@ function form(app, message = '') {
 
   document.title = 'Connect an app - Arivu';
   main.replaceChildren(h('div', { class: 'page' }, h('form', { class: 'notice', onsubmit: submit, novalidate: true },
+    logo(),
     h('h1', { tabindex: '-1' }, 'Let an app use your memories?'),
     h('p', {}, 'An app that calls itself ', h('b', {}, app.app), ' is asking. After you answer, your browser goes to ', h('b', {}, app.host), '.'),
     warning && h('p', { class: 'err' }, warning),

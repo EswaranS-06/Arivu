@@ -16,6 +16,18 @@ export function h(tag, attrs = {}, ...children) {
   return el;
 }
 
+/** The Arivu logo, from icons.svg. Its colours come from .logo in style.css. */
+export function logo() {
+  const svg = document.createElementNS(SVG, 'svg');
+  svg.setAttribute('class', 'logo');
+  svg.setAttribute('role', 'img');
+  svg.setAttribute('aria-label', 'Arivu');
+  const use = document.createElementNS(SVG, 'use');
+  use.setAttribute('href', '/icons.svg#logo');
+  svg.append(use);
+  return svg;
+}
+
 /** An icon from icons.svg. Decorative: the button around it needs its own words. */
 export function icon(name) {
   const svg = document.createElementNS(SVG, 'svg');

@@ -1,4 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg">
+<symbol id="logo" viewBox="-10 -1 652 102"><polygon stroke="none" points="-7.5,100 50,0 107.5,100 92.5,100 50,26 7.5,100"/><rect x="40" y="68" width="20" height="20" fill="currentColor" stroke="none"/><path transform="translate(150 0)" d="M0 100V6.5H46a25 25 0 0 1 0 50H0" fill="none" stroke-width="13"/><polygon stroke="none" points="182,56 198,56 232,100 216,100"/><path transform="translate(272 0)" d="M0 0V100" fill="none" stroke-width="13"/><polygon stroke="none" points="318.5,0 333.5,0 376,74 418.5,0 433.5,0 376,100"/><path transform="translate(474 0)" d="M0 0V56a37.5 37.5 0 0 0 75 0V0" fill="none" stroke-width="13"/><rect x="578" y="87" width="62" height="13" fill="currentColor" stroke="none"/></symbol>
 <symbol id="search" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.5"/><path d="m10.5 10.5 3 3"/></symbol>
 <symbol id="plus" viewBox="0 0 16 16"><path d="M8 3v10M3 8h10"/></symbol>
 <symbol id="map" viewBox="0 0 16 16"><circle cx="4" cy="4" r="1.8"/><circle cx="12" cy="6" r="1.8"/><circle cx="6" cy="12.5" r="1.8"/><path d="m5.8 4.4 4.4 1.1M4.5 5.8l1.1 4.9M10.8 7.4 7.3 11.2"/></symbol>

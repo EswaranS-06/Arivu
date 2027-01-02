@@ -1,4 +1,4 @@
-# Arivu
+<h1><picture><source media="(prefers-color-scheme: dark)" srcset="site/logo-dark.svg"><img src="site/logo.svg" alt="Arivu" width="300"></picture></h1>
 
 **One memory for all your AI apps.**
 
